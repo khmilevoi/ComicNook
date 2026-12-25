@@ -1,0 +1,290 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {create} = require('../src/translations.js');
+
+function library(translate = false) {
+  const item = {id:'book:1-4',bookId:'book',first:1,last:4,total:4,ru:0,status:'ready',translate};
+  const data = {ready:[1],pending:[3],failed:[4]};
+  const saved = new Set(), requests = [], posts = [];
+  const store = {
+    snapshot:() => ({items:[item],ready:true}),
+    translated:(id,n) => saved.has(n),has:() => true,
+    storeTranslation:async (id,n) => { saved.add(n);item.ru=saved.size; },
+  };
+  const env = {
+    navigator:{onLine:true},dispatchEvent(){},confirm:() => false,
+    async fetch(url,options) {
+      requests.push(url);
+      if (url.includes('?ids=')) return Response.json({book:data});
+      if (options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        assert.equal(options.headers['X-Panel'],'1');
+        posts.push(body);
+        if (body.page) return Response.json({status:'queued'},{status:202});
+        for (const n of body.pages) {
+          data.pending.push(n);
+          data.failed = data.failed.filter(v=>v!==n);
+        }
+      }
+      return Response.json(data);
+    }
+  };
+  return {api:create(store,env),env,item,requests,posts,data,saved};
+}
+
+test('old and unmarked downloads only GET existing translations and resume on reconnect',async () => {
+  const {api,env,requests,posts,data,saved} = library();
+  env.navigator.onLine=false;
+  await api.sync();
+  assert.deepEqual(requests,[]);
+  env.navigator.onLine=true;
+  assert.ok(await api.sync());
+  assert.deepEqual([...saved],[1]);
+  data.ready.push(3);
+  data.pending=[];
+  await api.sync();
+  assert.deepEqual([...saved],[1,3]);
+  assert.equal(requests.filter(path=>path.endsWith('1.jpg')).length,1);
+  assert.deepEqual(posts,[]);
+});
+
+test('a complete download keeps its old translation until a verified repair fits',async t=>{
+  const state={items:[],sizes:new Map()}, pages=new Map();
+  const store=require('../src/offline.js').create({
+    start:async()=>async change=>{
+      change?.(state,{put:(blob,key)=>pages.set(key,blob),delete:key=>pages.delete(key)});
+      return structuredClone(state);
+    },
+    load:async()=>new Blob(['original']),maxBytes:13,
+  });
+  const bitmap=globalThis.createImageBitmap;
+  t.after(()=>{globalThis.createImageBitmap=bitmap;});
+  globalThis.createImageBitmap=async()=>({close(){}});
+  const jpeg=text=>new Response(text,{headers:{'Content-Type':'image/jpeg'}});
+  await store.download({id:'a',bookId:'book',title:'Book',first:1,last:1});
+  await store.storeTranslation('book',1,jpeg('old'));
+  const key='ru:book/1';
+  const hash=text=>require('node:crypto').createHash('sha256').update(text).digest('hex');
+  for (const [body,expected] of [['wrong','fixed'],['toolarge','toolarge']]) {
+    await assert.rejects(store.storeTranslation('book',1,jpeg(body),hash(expected)));
+    assert.equal(await pages.get(key).text(),'old');
+    assert.equal(store.translationRevision('book',1),undefined);
+  }
+  const digest=hash('fixed'), calls=[];
+  const api=create(store,{navigator:{onLine:true},dispatchEvent(){},async fetch(url,options){
+    calls.push(url);
+    assert.equal(options.method,undefined);
+    return url.includes('?ids=') ?
+      Response.json({book:{ready:[1],revisions:{1:digest}}}) : jpeg('fixed');
+  }});
+  await api.sync();
+  await api.sync();
+  assert.deepEqual(calls,['/api/translation?ids=book','/api/translation/book/1.jpg?revision='+digest]);
+  assert.equal(await pages.get(key).text(),'fixed');
+  assert.equal(store.translationRevision('book',1),digest);
+  assert.equal(state.sizes.get(key),5);
+  await store.remove('a');
+  assert.equal(store.translationRevision('book',1),undefined);
+});
+
+test('smart reservation queues only missing RU pages while the original is still loading',async () => {
+  const {create:offline} = require('../src/offline.js');
+  const state = {items:[],sizes:new Map()};
+  const started = Promise.withResolvers(), jpeg = Promise.withResolvers(), posted = Promise.withResolvers();
+  const store = offline({
+    start:async () => async change => {
+      change?.(state,{put(){}});
+      return structuredClone(state);
+    },
+    load:async () => { started.resolve(); return jpeg.promise; }
+  });
+  const item = {id:'book:1-4',bookId:'book',issueId:'1',first:1,last:4,title:'One',smart:true};
+  const requests = [];
+  const api = create(store,{
+    navigator:{onLine:true},dispatchEvent(){},
+    async fetch(url,options) {
+      if (options.method==='POST') {
+        requests.push(JSON.parse(options.body));
+        posted.resolve();
+        return Response.json({pending:[2],ready:[],failed:[]});
+      }
+      return Response.json(requests.length ? {pending:[],ready:[],failed:[]} : {ready:[1],pending:[3],failed:[4]});
+    }
+  });
+  const reserve = (entry,signal) => api.smart(entry,signal,() => true);
+  const loading = store.download(item,undefined,undefined,reserve);
+  await Promise.all([started.promise,posted.promise]);
+  assert.equal(store.snapshot().items[0].done,0);
+  assert.deepEqual(requests,[{id:'book',pages:[2],intent:'smart'}]);
+  jpeg.resolve(new Blob(['page']));
+  await loading;
+  assert.equal(store.snapshot().items[0].status,'ready');
+  await store.download(item,undefined,undefined,reserve);
+  await api.sync();
+  assert.equal(requests.length,1);
+});
+
+test('smart work skips disabled servers, pinned arcs and cancelled or removed ranges',async () => {
+  for (const reason of ['disabled','pinned','cancelled','removed','paused']) {
+    const {api,env,item,posts} = library();
+    item.smart=true;
+    item.arc=reason==='pinned';
+    const controller = new AbortController();
+    let active=true;
+    const original=env.fetch;
+    env.fetch = async (...args) => {
+      if (reason==='disabled') return Response.json({status:'disabled'},{status:503});
+      if (reason==='cancelled') controller.abort();
+      if (reason==='removed') item.smart=false;
+      if (reason==='paused') active=false;
+      return original(...args);
+    };
+    await api.smart({...item},controller.signal,()=>active);
+    assert.deepEqual(posts,[],reason);
+    assert.equal(item.translate,false);
+  }
+});
+
+test('smart original does not wait for a stalled translation probe',async () => {
+  const state={items:[],sizes:new Map()};
+  const store=require('../src/offline.js').create({
+    start:async()=>async change=>{change?.(state,{put(){}});return structuredClone(state);},
+    load:async()=>new Blob(['original'])
+  });
+  const probe=Promise.withResolvers();
+  const item={id:'a',issueId:'1',bookId:'book',title:'One',first:1,last:2,smart:true};
+  await store.download(item,undefined,undefined,()=>probe.promise);
+  assert.equal(store.snapshot().items[0].status,'ready');
+  probe.reject(Error('offline'));
+});
+
+test('legacy translation intent, partial downloads and pinned arcs never generate requests',async () => {
+  const {api,posts,item,data} = library(true);
+  for (const status of ['ready','paused','waiting','error','downloading']) {
+    item.status=status;
+    item.arc=true;
+    await api.sync();
+  }
+  assert.deepEqual(posts,[]);
+  data.pending=[];
+  data.ready.push(2,3);
+  await api.sync();
+  assert.equal(api.status(item.id),'Ошибка перевода');
+  assert.equal(posts.length,0);
+});
+
+test('partial ranges fetch only existing original pages, poll when idle and stop when complete',async () => {
+  const item={id:'a',bookId:'book',first:1,last:4,total:4,done:2,ru:0,status:'paused'};
+  const pages = new Set(), calls = [];
+  const store={snapshot:()=>({ready:true,items:[item,{...item,id:'overlap'}]}),
+    translated:(id,n)=>pages.has(n),has:(id,n)=>n===2||n===4,
+    async storeTranslation(id,n){pages.add(n);item.ru=pages.size;}};
+  const ready=[1,2,3];
+  const env={navigator:{onLine:true},dispatchEvent(){},async fetch(url,options){
+    calls.push(url);
+    assert.equal(options.method,undefined);
+    return Response.json({book:{ready,failed:[],pending:[]}});
+  }};
+  const api=create(store,env);
+  assert.equal(await api.sync(),60000);
+  assert.deepEqual([...pages],[2]);
+  ready.push(4);
+  await api.sync();
+  assert.deepEqual([...pages],[2,4]);
+  assert.equal(await api.sync(),undefined);
+  assert.deepEqual(calls,['/api/translation?ids=book','/api/translation/book/2.jpg',
+    '/api/translation?ids=book','/api/translation/book/4.jpg']);
+});
+
+test('reconnect only submits for an active smart window when generation is enabled',async()=>{
+  const {api,env,posts,item,data}=library(true);
+  item.smart=true;
+  item.issueId='22';
+  env.PanelSmart={windowIds:()=>new Set(['21'])};
+  await api.sync();
+  env.PanelSmart.windowIds=()=>new Set(['22']);
+  const normal=env.fetch;
+  env.fetch=async (url,options)=>url.includes('?ids=') ?
+    Response.json({book:data},{headers:{'X-Panel-Translation':'disabled'}}):normal(url,options);
+  await api.sync();
+  assert.deepEqual(posts,[]);
+  env.fetch=normal;
+  await api.sync();
+  await api.sync();
+  assert.deepEqual(posts,[{id:'book',pages:[2],intent:'smart'}]);
+});
+
+test('reader checks status without billing and submits only the requested page',async () => {
+  const {api,posts} = library();
+  assert.equal(await api.check('book',1),'ready');
+  assert.equal(await api.check('book',2),undefined);
+  assert.deepEqual(posts,[]);
+  assert.equal(await api.queue('book',2),'pending');
+  assert.deepEqual(posts,[{id:'book',page:2}]);
+});
+
+function reader() {
+  const mock=library();
+  let time=0, timer;
+  Object.assign(mock.env,{
+    performance:{now:()=>time},
+    document:{hidden:false,querySelector:()=>null},
+    clearTimeout:()=>{ timer=undefined; },
+    setTimeout:(run,delay)=>{ timer={run,at:time+delay};return 1; }
+  });
+  return {...mock,async tick(ms){
+    time+=ms;
+    if(timer && timer.at<=time){const {run}=timer;timer=undefined;await run();}
+  }};
+}
+
+test('visible dwell survives same-issue turns and prioritizes the current pending page',async()=>{
+  const {api,tick,posts}=reader();
+  const source={page:2,last:5};
+  api.watch('book',2,source,false);
+  await tick(5000);
+  assert.deepEqual(posts,[]);
+  api.watch('book',2,source,true);
+  await tick(1900);
+  api.watch('book',3,source,false);
+  api.watch('book',3,source,true);
+  await tick(1099);
+  assert.deepEqual(posts,[]);
+  await tick(1);
+  assert.deepEqual(posts,[{id:'book',pages:[3,2,5],intent:'reading',priority:3}]);
+  api.resume();
+  await tick(5000);
+  assert.equal(posts.length,1);
+});
+
+test('closed, hidden, replaced and offline readers do not enqueue stale issues',async()=>{
+  const {api,tick,posts,env}=reader();
+  api.watch('book',2,{page:2,last:5},true);
+  await tick(2000);
+  api.watch('book',8,undefined,true);
+  await tick(1500);
+  api.watch();
+  await tick(5000);
+  api.watch('book',8,undefined,true);
+  env.document.hidden=true;
+  api.resume();
+  await tick(5000);
+  env.document.hidden=false;
+  env.navigator.onLine=false;
+  api.resume();
+  await tick(5000);
+  assert.deepEqual(posts,[]);
+  env.navigator.onLine=true;
+  api.resume();
+  await tick(3000);
+  assert.deepEqual(posts,[{id:'book',pages:[8],intent:'reading',priority:8}]);
+});
+
+test('closing a reader while a status request is in flight cancels the batch',async()=>{
+  const {api,tick,posts,env}=reader();
+  const normal=env.fetch;
+  env.fetch=(...args)=>{api.watch();return normal(...args);};
+  api.watch('book',2,{page:2,last:5},true);
+  await tick(3000);
+  assert.deepEqual(posts,[]);
+});

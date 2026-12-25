@@ -1,0 +1,39 @@
+# Opt in explicitly. Paths are relative to the installed compose.yaml.
+services:
+  progress:
+    image: panel-progress-translation:local
+    build:
+      context: ./translation
+    environment:
+      PANEL_TRANSLATION_DIR: /data/ru
+      PANEL_TRANSLATION_PYTHON: /opt/venv/bin/python
+      PANEL_TRANSLATION_WORKER: /app/translation/worker.py
+      DEEPL_AUTH_KEY_FILE: /run/secrets/deepl
+      PANEL_CT_ROOT: /opt/comic-translate
+      PANEL_CT_MODELS: /opt/models
+      PANEL_CT_FONT: /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+    secrets: [deepl]
+    volumes:
+      - type: bind
+        source: ../panel-translation/upstream
+        target: /opt/comic-translate
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../panel-translation/models
+        target: /opt/models
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    cpus: 2.0
+    networks: [sync, translation_egress]
+
+networks:
+  translation_egress: {}
+
+secrets:
+  deepl:
+    file: ../panel-translation/deepl.key

@@ -1,0 +1,37 @@
+{
+  "name": "comics-library",
+  "private": true,
+  "packageManager": "pnpm@10.31.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "node build.mjs",
+    "preview": "vite preview",
+    "test:node": "node --test \"test/*.test.cjs\" sync/test.cjs sync/translation.test.cjs",
+    "test:python": "node tools/test-python.mjs",
+    "test:e2e": "pnpm build && playwright test",
+    "test": "pnpm build && pnpm test:node && pnpm test:python",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src test sync tools *.mjs",
+    "format": "prettier --write package.json tsconfig.json eslint.config.mjs tools/test-python.mjs \"src/**/*.{ts,tsx}\" --no-error-on-unmatched-pattern",
+    "format:check": "prettier --check package.json tsconfig.json eslint.config.mjs tools/test-python.mjs \"src/**/*.{ts,tsx}\" --no-error-on-unmatched-pattern",
+    "check": "pnpm lint && pnpm typecheck && pnpm format:check && pnpm test",
+    "check:all": "pnpm check && playwright test"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@fontsource-variable/inter": "^5.3.2",
+    "@fontsource/oswald": "^5.3.1",
+    "@playwright/test": "1.66.1",
+    "@resvg/resvg-js": "^2.6.2",
+    "@types/node": "^24.19.5",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.1",
+    "prettier": "^3.10.3",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.77.0",
+    "vite": "^8.4.6"
+  }
+}

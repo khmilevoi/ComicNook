@@ -1,0 +1,12 @@
+import '../sync/client.js';
+import './matches.js';
+import './offline.js';
+import './retry.js';
+import './background.js';
+import './app.js';
+import './active-arcs.js';
+import './analysis.js';
+import './translations.js';
+import './reader.js';
+import './downloads.js';
+import './smart.js';

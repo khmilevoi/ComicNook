@@ -1,0 +1,2 @@
+# Unit tests mock the OCR and rendering engines. For PANEL_TEST_PAGE use requirements.txt.
+requests>=2.32,<3

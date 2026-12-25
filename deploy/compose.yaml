@@ -1,0 +1,38 @@
+services:
+  web:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "192.168.50.10:8731:80"
+    volumes:
+      - "./public:/usr/share/nginx/html:ro"
+      - "./default.conf:/etc/nginx/conf.d/default.conf:ro"
+    networks: [default, sync]
+    logging:
+      driver: local
+  progress:
+    image: node:24-alpine
+    restart: unless-stopped
+    command: ["node", "/app/server.cjs"]
+    environment:
+      HOST: 0.0.0.0
+      DB: /data/progress.sqlite
+      CATALOG: /library/index.json
+    volumes:
+      - "./sync/server.cjs:/app/server.cjs:ro"
+      - "./sync/client.js:/app/client.js:ro"
+      - "./sync/translation.cjs:/app/translation.cjs:ro"
+      - "./public/library:/library:ro"
+      - "panel-progress:/data"
+    networks: [sync]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: local
+networks:
+  default: {}
+  sync:
+    internal: true
+volumes:
+  panel-progress: {}

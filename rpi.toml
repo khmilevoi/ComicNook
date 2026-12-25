@@ -1,0 +1,30 @@
+schema = 1
+
+[project]
+name = "panel"
+
+[source]
+repo = "/var/tmp/panel-rpi-source/panel.bundle"
+branch = "main"
+
+[build]
+compose = "deploy/compose.rpi.yaml"
+
+[ingress]
+service = "web"
+port = 80
+expose = "private"
+
+[healthcheck]
+path = "/"
+expect = "200"
+timeout = "60s"
+
+[secrets]
+files = [".secrets/deepl.key"]
+file_mode = "0640"
+
+[timeouts]
+fetch = "2m"
+build = "30m"
+up = "5m"

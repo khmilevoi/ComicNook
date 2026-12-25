@@ -60,13 +60,18 @@ test('a complete download keeps its old translation until a verified repair fits
   const bitmap=globalThis.createImageBitmap;
   t.after(()=>{globalThis.createImageBitmap=bitmap;});
   globalThis.createImageBitmap=async()=>({close(){}});
-  const jpeg=text=>new Response(text,{headers:{'Content-Type':'image/jpeg'}});
+  const boxes=[{x:.2,y:.3,w:.1,h:.05}];
+  const jpeg=(text,metadata=JSON.stringify(boxes))=>new Response(text,{
+    headers:{'Content-Type':'image/jpeg','X-Panel-Dialogues':metadata}
+  });
   await store.download({id:'a',bookId:'book',title:'Book',first:1,last:1});
   await store.storeTranslation('book',1,jpeg('old'));
+  assert.deepEqual(store.translationDialogues('book',1),boxes);
   const key='ru:book/1';
   const hash=text=>require('node:crypto').createHash('sha256').update(text).digest('hex');
   for (const [body,expected] of [['wrong','fixed'],['toolarge','toolarge']]) {
-    await assert.rejects(store.storeTranslation('book',1,jpeg(body),hash(expected)));
+    await assert.rejects(store.storeTranslation('book',1,jpeg(body,'bad'),hash(expected)));
+    assert.deepEqual(store.translationDialogues('book',1),boxes);
     assert.equal(await pages.get(key).text(),'old');
     assert.equal(store.translationRevision('book',1),undefined);
   }
@@ -83,7 +88,12 @@ test('a complete download keeps its old translation until a verified repair fits
   assert.equal(await pages.get(key).text(),'fixed');
   assert.equal(store.translationRevision('book',1),digest);
   assert.equal(state.sizes.get(key),5);
+  await store.storeTranslation('book',1,jpeg('new','[{"x":0,"y":0,"w":2,"h":1}]'),hash('new'));
+  assert.equal(store.translationDialogues('book',1),undefined);
+  await store.storeTranslation('book',1,jpeg('fixed'),digest);
+  assert.deepEqual(store.translationDialogues('book',1),boxes);
   await store.remove('a');
+  assert.equal(store.translationDialogues('book',1),undefined);
   assert.equal(store.translationRevision('book',1),undefined);
 });
 

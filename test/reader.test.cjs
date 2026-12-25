@@ -2,7 +2,7 @@ const {scriptSource} = require('../tools/script-source.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {runInNewContext} = require('node:vm');
-const reader = scriptSource('reader');
+const reader = ['bubbles','zoom','reader'].map(scriptSource).join('\n');
 
 async function openReader(detect, mode = 'panels', movement, dialogues, dialogueMotion, service, arc, options = {}) {
   const elements = {};
@@ -25,6 +25,7 @@ async function openReader(detect, mode = 'panels', movement, dialogues, dialogue
   const pending = new Map(), timers = new Map(), preference = {matches:false};
   let id = 0, now = 1;
   const window = {...element(),PanelAnalysis:service,PanelDetector:{detect},matchMedia:()=>preference,
+    fetch:options.fetch,PanelOffline:options.store,
     getComputedStyle:()=>({backgroundColor:'#090909'}),
     setTimeout(fn){ timers.set(++id,fn); return id; },
     clearTimeout(key){ timers.delete(key); },
@@ -61,6 +62,7 @@ async function openReader(detect, mode = 'panels', movement, dialogues, dialogue
     $('#readerChapters').querySelector = $;
   }
   runInNewContext(reader,{
+    AbortController,AbortSignal,
     icon:id => ({id}),
     $,window,localStorage,location,history,navigator:{connection:{saveData:true}},
     document:{body:element(),querySelector:()=>null,createElement:()=>({
@@ -853,6 +855,41 @@ function deferredAnalysis() {
   };
 }
 const flush = () => new Promise(resolve => setImmediate(resolve));
+
+test('standalone dialogue lookup neither blocks the local steps nor follows a page turn',async () => {
+  const jobs = [];
+  const options = {
+    store:{has:()=>false,validateDialogues:boxes=>boxes},
+    fetch:(path,{signal,body}) => new Promise(resolve => {
+      jobs.push({path,signal,body:JSON.parse(body),resolve});
+    })
+  };
+  const panels = () => [{x:0,y:0,w:1,h:.25},{x:0,y:.25,w:1,h:.75}];
+  const {$,window} = await openReader(panels,'panels','instant','true','false',null,null,options);
+  const status = () => $('#frameStatus').textContent;
+  const next = () => $('#nextPage').onclick();
+  const boxes = [{x:.1,y:.04,w:.1,h:.05},{x:.24,y:.04,w:.1,h:.05}];
+  window.DialogueDetector = {detect:() => boxes};
+  window.resize();
+  next();
+  next();
+  assert.equal(status(),'1/2 · Речь 1/1');
+  assert.equal(jobs[0].path,'/api/translation/dialogues');
+  assert.deepEqual(jobs[0].body,{id:'book',page:1});
+  $('#nextSheet').onclick();
+  assert.ok(jobs[0].signal.aborted);
+  $('#pageImage').onload();
+  next();
+  next();
+  jobs[0].resolve(Response.json({dialogues:boxes}));
+  await flush();
+  assert.equal(status(),'1/2 · Речь 1/1');
+  jobs[1].resolve(Response.json({dialogues:boxes}));
+  await flush();
+  assert.equal(status(),'1/2 · Речь 1/2');
+  next();
+  assert.equal(status(),'1/2 · Речь 2/2');
+});
 
 test('async detection shows page immediately, queues only one step and ignores obsolete jobs',async () => {
   const service = deferredAnalysis();

@@ -58,6 +58,9 @@ async function serve(page, background) {
     if (path.endsWith('.jpg')) imageRequests.push(req.url);
     const file = files.get(path);
     if (background && /^\/library\/orbit\/\d+\.jpg$/.test(path)) await pages.promise;
+    if (path === '/api/translation/orbit/2.jpg') {
+      res.setHeader('X-Panel-Dialogues', JSON.stringify([{ x: 0.1, y: 0.2, w: 0.3, h: 0.1 }]));
+    }
     res.writeHead(file ? 200 : 404, {
       'Content-Type': file?.[0] ?? 'text/plain',
       'Cache-Control': 'no-store',
@@ -277,6 +280,8 @@ async function verifyUpdate({ session, background }) {
   await cold.locator('#downloads .close').click();
   await cold.getByRole('link', resume).click();
   await expectImage(cold, 2);
+  expect(await cold.evaluate(() => globalThis.PanelOffline.translationDialogues('orbit', 2)))
+    .toEqual([{ x: 0.1, y: 0.2, w: 0.3, h: 0.1 }]);
   await cold.getByRole('button', { name: 'Показать перевод' }).click();
   await expectImage(cold, 2, true);
   await cold.getByRole('button', { name: 'Показать оригинал' }).click();

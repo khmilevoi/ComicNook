@@ -257,6 +257,58 @@ async function touchGesture(page, context) {
   };
 }
 
+test('guided reading steps through separate balloons without a translation', async ({ page }) => {
+  const requests = [];
+  const ready = page.waitForResponse('**/api/translation/dialogues');
+  await page.route('**/api/translation/dialogues', route => {
+    requests.push(route.request().postDataJSON());
+    const dialogues = [0.26, 0.1].map(x => ({
+      x, y: 0.03, w: 0.06, h: 0.025,
+      bubble: { x: x - 0.02, y: 0.02, w: 0.1, h: 0.05 },
+    }));
+    return route.fulfill({ json: { dialogues } });
+  });
+  await openReader(page);
+  await enterGuided(page, {
+    panels: [{ x: 0, y: 0, w: 1, h: 0.1 }, { x: 0, y: 0.1, w: 1, h: 0.9 }],
+    dialogues: [],
+  });
+  const next = page.locator('#nextPage');
+  const status = page.locator('#frameStatus');
+  await (await ready).finished();
+  await next.click();
+  await expect(status).toHaveText('Кадр 1 из 2');
+  await next.click();
+  await expect(status).toHaveText('1/2 · Речь 1/2');
+  await next.click();
+  await expect(status).toHaveText('1/2 · Речь 2/2');
+  expect(requests).toEqual([{ id: 'orbit', page: 1 }]);
+});
+
+test('guided reading uses translation boxes on the original and the Russian page', async ({ page }) => {
+  const body = new Resvg('<svg xmlns="http://www.w3.org/2000/svg" width="160" height="240"/>').render().asPng();
+  await page.route('**/api/translation/orbit', route => route.fulfill({
+    json: { ready: [1], pending: [], failed: [] },
+  }));
+  await page.route('**/api/translation/orbit/1.jpg', route => route.fulfill({
+    contentType: 'image/png', body,
+    headers: { 'X-Panel-Dialogues': JSON.stringify([{ x: 0.45, y: 0.02, w: 0.1, h: 0.06 }]) },
+  }));
+  await openReader(page);
+  const translate = page.locator('#translatePage');
+  await expect(translate).toHaveAccessibleName('Показать перевод');
+  await enterGuided(page, {
+    panels: [{ x: 0, y: 0, w: 1, h: 0.1 }, { x: 0, y: 0.1, w: 1, h: 0.9 }],
+    dialogues: [],
+  });
+  await page.locator('#nextPage').click();
+  await page.locator('#nextPage').click();
+  await expect(page.locator('#frameStatus')).toHaveText('1/2 · Речь 1/1');
+  await translate.click();
+  await expect(page.locator('.translatedPage')).toBeVisible();
+  await expect(page.locator('#frameStatus')).toHaveText('1/2 · Речь 1/1');
+});
+
 test('guided pinch and pan keep the current view until a fresh squeeze', async ({ page, context }) => {
   await openReader(page);
   await enterGuided(page, {

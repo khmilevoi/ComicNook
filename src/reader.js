@@ -2,6 +2,8 @@ import { $, icon, make } from './dom.js';
 import { localBooks, localTab, notify, persist, progressSync, render, resetFilters, restoreLocal, selectLocal, setLocalBooks, setProgressSync, state } from './app.js';
 import { bestCopy, chaptersByBook, connectEditions, showContents } from './editions.js';
 import { rememberIssue, shelfRecord } from './shelf.js';
+import { combineDialogues, requestDialogues } from './bubbles.js';
+import { panelAt, readingSteps, correspondingStep } from './zoom.js';
 
 // Local comics live on the same origin. Only the current page and its neighbour are loaded.
 (() => {
@@ -24,6 +26,39 @@ import { rememberIssue, shelfRecord } from './shelf.js';
   const translate = $('#translatePage');
   const translationStatus = $('#translationStatus');
   let translated, preferRussian = false, lookup, poll, notice, waiting = false, failed = false;
+  let dialogueRequest, pageDialogues, translationBoxes;
+  function cancelDialogues() {
+    dialogueRequest?.abort();
+    dialogueRequest = undefined;
+  }
+  function updateDialogues(boxes,standalone = false) {
+    const before = pageDialogues || translationBoxes;
+    if (standalone) pageDialogues = boxes;
+    else {
+      translationBoxes = boxes;
+      if (boxes?.some(box => box.bubble)) cancelDialogues();
+    }
+    if (before !== (pageDialogues || translationBoxes) && guided() && dialogues.checked && panels.length) {
+      reflow({preserveZoom:true});
+    }
+  }
+  async function loadDialogues() {
+    if (!active || !guided() || !dialogues.checked || issueCover || dialogueRequest ||
+        pageDialogues || translationBoxes?.some(box => box.bubble) || !window.fetch ||
+        image?.hidden || paper.classList.contains('loading')) return;
+    const controller = dialogueRequest = new AbortController();
+    const {id} = active, page = current;
+    try {
+      if (offline() || navigator.serviceWorker?.controller) await window.PanelOffline?.ready;
+      if (controller.signal.aborted) return;
+      const stored = window.PanelOffline?.pageDialogues?.(id,page);
+      if (stored) return updateDialogues(stored,true);
+      if (offline()) return;
+      const boxes = await requestDialogues(id,page,controller.signal);
+      if (!controller.signal.aborted && boxes) updateDialogues(boxes,true);
+    } catch { /* Local analysis remains available without the detector service. */ }
+    finally { if (controller === dialogueRequest) dialogueRequest = undefined; }
+  }
   function translationMessage(text) {
     clearTimeout(notice);
     translationStatus.textContent = text;
@@ -44,6 +79,8 @@ import { rememberIssue, shelfRecord } from './shelf.js';
     translate.dataset.state = shown ? 'shown' : waiting ? 'pending' : translated ? 'ready' : '';
   }
   function clearTranslation() {
+    cancelDialogues();
+    pageDialogues = translationBoxes = undefined;
     if (!translator) return;
     clearTimeout(poll);
     lookup?.abort();
@@ -65,17 +102,21 @@ import { rememberIssue, shelfRecord } from './shelf.js';
     lookup?.abort();
     const controller = lookup = new AbortController();
     const {id} = active, page = current;
-    const cached = window.PanelOffline?.translated(id,page);
     const timeout = setTimeout(() => controller.abort(),20000);
-    let url;
+    let url, result;
     try {
+      // On a cold deep link the worker can serve the original before this tab
+      // has read the saved translation metadata. Never delay the original.
+      if (offline() || navigator.serviceWorker?.controller) await window.PanelOffline?.ready;
+      if (controller !== lookup) return;
+      const cached = window.PanelOffline?.translated(id,page);
       if (!cached && offline()) throw Error();
       if (explicit) {
         waiting = true;
         translationState();
       }
       if (explicit && !cached) {
-        const result = await translator.queue(id,page,controller.signal,failed);
+        result = await translator.queue(id,page,controller.signal,failed);
         if (controller !== lookup) return;
         if (result === 'pending') {
           translationMessage('Готовим перевод…');
@@ -91,7 +132,6 @@ import { rememberIssue, shelfRecord } from './shelf.js';
             result === 'disabled' ? 'Перевод на плате отключён.' : 'Не удалось перевести страницу.');
           return;
         }
-        url = URL.createObjectURL(result);
       } else if (!cached) {
         const state = await translator.check(id,page,controller.signal);
         if (controller !== lookup) return;
@@ -106,12 +146,15 @@ import { rememberIssue, shelfRecord } from './shelf.js';
           translationState();
           return;
         }
+        result = await translator.image(id,page,controller.signal);
+        if (controller !== lookup) return;
       }
+      const boxes = cached ? window.PanelOffline.translationDialogues(id,page) : result.dialogues;
       const copy = new Image();
       copy.className = 'translatedPage';
       copy.draggable = false;
       copy.alt = image.alt+' · Перевод';
-      if (repair) url = URL.createObjectURL(repair);
+      if (repair || result) url = URL.createObjectURL(repair || result.blob);
       copy.src = url || translator.path(id,page);
       await copy.decode();
       if (controller !== lookup) return;
@@ -122,6 +165,7 @@ import { rememberIssue, shelfRecord } from './shelf.js';
       matchCamera();
       translationState();
       image.after(copy);
+      updateDialogues(boxes);
       translationMessage('');
       if (!cached && saved(page)) translator.refresh();
     } catch {
@@ -142,7 +186,7 @@ import { rememberIssue, shelfRecord } from './shelf.js';
     } else if (waiting) translationMessage('Готовим перевод…');
     else if (!failed || translator.confirmRetry()) loadTranslation(true);
   };
-  window.addEventListener('online',() => loadTranslation());
+  window.addEventListener('online',() => { loadTranslation(); loadDialogues(); });
   window.addEventListener('panel:reader-translation',() => {
     if (!waiting && !translated) loadTranslation();
   });
@@ -184,131 +228,28 @@ import { rememberIssue, shelfRecord } from './shelf.js';
       return [];
     }
   }
-  // Slanted crops can overlap substantially. Use the actual boundary for
-  // ownership, retaining the padded rectangle for readable close-ups.
-  function containsPoint(polygon,x,y) {
-    let inside = false;
-    for (let i=0,j=polygon.length-1;i<polygon.length;j=i++) {
-      const [a,b] = polygon[j], [c,d] = polygon[i];
-      if ((b>y) !== (d>y) && x < a+(c-a)*(y-b)/(d-b)) inside = !inside;
+  function pageSteps() {
+    if (!panels.length) return [];
+    let text = [];
+    if (dialogues.checked) {
+      const local = window.PanelAnalysis ? dialogueCache.get(pagePath(current)) :
+        window.DialogueDetector && detectFrames(dialogueCache,window.DialogueDetector,1500);
+      text = combineDialogues(pageDialogues || translationBoxes,local || []);
     }
-    return inside;
+    return readingSteps({panels,dialogues:text,width:paper.clientWidth,height:paper.clientHeight,
+      pageWidth:image.naturalWidth,pageHeight:image.naturalHeight});
   }
-  function crossesTop(polygon,x,y,bottom) {
-    // A balloon straddling a tilted gutter belongs with the scene below it.
-    // Ignore nearly vertical edges shared by side-by-side panels.
-    for (let i=0,j=polygon.length-1;i<polygon.length;j=i++) {
-      const [a,b] = polygon[j], [c,d] = polygon[i];
-      if ((a>x) === (c>x) || Math.abs(d-b) >= Math.abs(c-a)) continue;
-      const edge = b+(d-b)*(x-a)/(c-a);
-      if (edge >= y && edge < bottom && containsPoint(polygon,x,bottom)) return true;
-    }
-    return false;
-  }
-  function panelAt(x,y,bottom = y) {
-    let owner = -1, area = Infinity;
-    let lower = -1;
-    panels.forEach((box,index) => {
-      if (x < box.x || x > box.x+box.w || bottom < box.y || y > box.y+box.h) return;
-      if (box.polygon && !containsPoint(box.polygon,x,y)) {
-        if (bottom > y && crossesTop(box.polygon,x,y,bottom)) lower = index;
-        return;
-      }
-      if (y < box.y) return;
-      if (box.w*box.h < area) {
-        owner = index;
-        area = box.w*box.h;
-      }
-    });
-    return lower >= 0 && (owner < 0 || panels[owner].polygon) ? lower : owner;
-  }
-  function dialogueViews(box,getText) {
-    if (!dialogues.checked || !(window.PanelAnalysis || window.DialogueDetector)) return [];
-    // Viewport aspect in normalized page coordinates.
-    const aspect = paper.clientWidth*image.naturalHeight/(paper.clientHeight*image.naturalWidth);
-    const mismatch = box.w/box.h/aspect;
-    if (!aspect || !Number.isFinite(aspect)) return [];
-    const fits = mismatch < 1.65 && mismatch > 1/1.65;
-    const extent = Math.max(box.w/aspect,box.h);
-    const text = getText();
-    // Even a well-fitted panel can have a tiny caption on a phone. Compare
-    // its width in CSS pixels at the overview scale, including letterboxing.
-    if (fits && panels.length > 1 && !text.some(a =>
-      a.w <= box.w*.22 && a.h <= box.h*.2 && a.w*paper.clientWidth/(extent*aspect) < 96
-    )) return [];
-    // Soft gutters may leave an entire page as one panel. Read its small
-    // captions from top to bottom even when the page itself fits the screen.
-    if (fits && panels.length === 1 &&
-        text.filter(a => a.h <= box.h*.14 && a.w <= box.w*.5).length < 2) return [];
-    const wide = !fits && mismatch > 1;
-    text.sort((a,b) => wide ? a.x-b.x || a.y-b.y : a.y-b.y || a.x-b.x);
-    // Merge consecutive bubbles if they fit together at a useful magnification.
-    const groups = [];
-    for (const {x,y,w,h} of text) {
-      const last = groups.at(-1);
-      if (last) {
-        const left = Math.min(last.x,x), top = Math.min(last.y,y);
-        const right = Math.max(last.right,x+w), bottom = Math.max(last.bottom,y+h);
-        if (Math.max((right-left)/aspect,bottom-top) <= extent*.43) {
-          Object.assign(last,{x:left,y:top,right,bottom});
-          continue;
-        }
-      }
-      groups.push({x,y,right:x+w,bottom:y+h});
-    }
-    return groups.flatMap(({x,y,right,bottom}) => {
-      const height = Math.max(extent/3,(right-x)*1.18/aspect,(bottom-y)*1.18);
-      if (height > extent*.86) return [];
-      // A balloon can cross the panel edge. Keep its full lettering in the
-      // close-up without changing panel ownership or the overview crop.
-      const left = Math.min(box.x,x), top = Math.min(box.y,y);
-      const limitX = Math.max(box.x+box.w,right), limitY = Math.max(box.y+box.h,bottom);
-      const bounds = {x:left,y:top,w:limitX-left,h:limitY-top};
-      const w = Math.min(bounds.w,height*aspect), h = Math.min(bounds.h,height);
-      return [{w,h,bounds,x:Math.max(left,Math.min(limitX-w,(x+right-w)/2)),
-        y:Math.max(top,Math.min(limitY-h,(y+bottom-h)/2))}];
-    });
-  }
-  function readingSteps() {
-    let grouped;
-    function textFor(index) {
-      if (!grouped) {
-        grouped = panels.map(() => []);
-        const text = window.PanelAnalysis ? dialogueCache.get(pagePath(current)) || [] :
-          detectFrames(dialogueCache,window.DialogueDetector,1500);
-        for (const bubble of text) {
-          const {x,y,w,h} = bubble;
-          grouped[panelAt(x+w/2,y+h/2,y+h)]?.push(bubble);
-        }
-      }
-      return grouped[index];
-    }
-    const steps = panels.flatMap((box,index) => {
-      const full = {...box,index};
-      const views = dialogueViews(box,() => textFor(index));
-      if (!views.length) return [full];
-      return [full,...views.map((view,i) => ({...view,index,speech:i+1,count:views.length})),{...full,end:true}];
-    });
-    // Distinct indices keep the opening and closing views apart on resize.
-    const first = panels[0], last = panels.at(-1);
-    if (panels.length > 1 && (first.w < 1 || first.h < 1)) {
-      steps.unshift({x:0,y:0,w:1,h:1,index:-2,overview:true});
-    }
-    if (panels.length > 1 && (last.w < 1 || last.h < 1)) {
-      steps.push({x:0,y:0,w:1,h:1,index:-1,overview:true});
-    }
-    return steps;
-  }
-  function reflow() {
+  function reflow({preserveZoom = false} = {}) {
     if (!active) return;
     if (!panels.length) {
-      if (manual) showFrame();
+      if (manual && !preserveZoom) showFrame();
       return;
     }
     const old = frames[frame];
-    frames = readingSteps();
-    frame = frames.findIndex(step => step.index === old.index && step.speech === old.speech && step.end === old.end);
-    if (frame < 0) frame = frames.findIndex(step => step.index === old.index);
+    frames = pageSteps();
+    frame = correspondingStep(frames,old);
+    // Update the navigation steps without interrupting a pinch or a pan.
+    if (preserveZoom && (manual || pinch)) return updateFrameControls();
     stopCamera();
     showFrame();
   }
@@ -495,8 +436,7 @@ import { rememberIssue, shelfRecord } from './shelf.js';
   }
   if (window.ResizeObserver) new ResizeObserver(reflow).observe(paper);
   else window.addEventListener('resize',reflow);
-  function showFrame(transition = false) {
-    const multiple = frames.length > 1;
+  function updateFrameControls() {
     const step = frames[frame];
     const focused = guided() && !!step && !atOverview();
     paper.classList.toggle('focusedPanel',focused);
@@ -541,7 +481,10 @@ import { rememberIssue, shelfRecord } from './shelf.js';
     $('#prevPage').disabled = frame === 0 && first && !(waiting && enteredBackwards);
     $('#nextPage').disabled = !issueCover && frame+1 >= frames.length && last && !(waiting && !enteredBackwards);
     if (issueCover) $('#nextPage').setAttribute('aria-label','Первая страница выпуска');
-    if (multiple) focusFrame(transition);
+  }
+  function showFrame(transition = false) {
+    updateFrameControls();
+    if (frames.length > 1) focusFrame(transition);
     else if (image) {
       resetZoom();
       image.style.transform = image.style.clipPath = '';
@@ -556,6 +499,7 @@ import { rememberIssue, shelfRecord } from './shelf.js';
   function prepareFrames() {
     const key = pagePath(current);
     const speech = dialogues.checked;
+    if (speech) loadDialogues();
     const service = window.PanelAnalysis;
     if (!service || (frameCache.has(key) && (!speech || dialogueCache.has(key)))) {
       panels = service ? frameCache.get(key) : detectFrames(frameCache,window.PanelDetector,800);
@@ -571,10 +515,10 @@ import { rememberIssue, shelfRecord } from './shelf.js';
         remember(frameCache,key,result.panels);
         if (speech) remember(dialogueCache,key,result.dialogues || []);
       }
-      if (panels.length) reflow();
+      if (panels.length) reflow({preserveZoom:true});
       else {
         panels = frameCache.get(key) || [];
-        frames = readingSteps();
+        frames = pageSteps();
         frame = enteredBackwards && frames.length ? frames.length-1 : 0;
         showFrame();
       }
@@ -582,6 +526,7 @@ import { rememberIssue, shelfRecord } from './shelf.js';
     });
   }
   function applyMode() {
+    if (!guided()) cancelDialogues();
     analysis = null;
     gesture = null;
     resetZoom();
@@ -592,7 +537,7 @@ import { rememberIssue, shelfRecord } from './shelf.js';
     stopCamera();
     panels = [];
     if (guided() && !issueCover && !paper.classList.contains('loading') && !image.hidden) prepareFrames();
-    frames = readingSteps();
+    frames = pageSteps();
     frame = enteredBackwards && frames.length ? frames.length-1 : 0;
     showFrame();
   }
@@ -609,6 +554,7 @@ import { rememberIssue, shelfRecord } from './shelf.js';
     dialogueMotion.checked = zoom == null ? movement !== 'instant' : zoom === 'true';
   } catch {}
   dialogues.onchange = () => {
+    if (!dialogues.checked) cancelDialogues();
     try { localStorage.setItem('panel.smartDialogues',String(dialogues.checked)); } catch {}
     if (guided() && window.PanelAnalysis && (analysis || panels.length)) {
       if (analysis) window.PanelAnalysis.cancel();
@@ -759,6 +705,10 @@ import { rememberIssue, shelfRecord } from './shelf.js';
       if (next !== image || !active) return;
       next.onload = next.onerror = null;
       paper.classList.remove('loading');
+      if (!issueCover) {
+        pageDialogues = window.PanelOffline?.pageDialogues?.(active.id,current);
+        translationBoxes = window.PanelOffline?.translationDialogues?.(active.id,current);
+      }
       applyMode();
       if (issueCover) {
         window.clearTimeout(coverTimer);
@@ -1093,7 +1043,7 @@ import { rememberIssue, shelfRecord } from './shelf.js';
     const fit = Math.min(rect.width/image.naturalWidth,rect.height/image.naturalHeight);
     const x = .5+(event.clientX-rect.left-rect.width/2)/(fit*image.naturalWidth);
     const y = .5+(event.clientY-rect.top-rect.height/2)/(fit*image.naturalHeight);
-    const index = panelAt(x,y);
+    const index = panelAt(panels,x,y);
     if (index < 0) return toggleUI();
     frame = frames.findIndex(view => view.index === index);
     showFrame('pan');

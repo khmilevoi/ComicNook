@@ -113,7 +113,8 @@ function server(path,catalogPath = process.env.CATALOG,translationOptions) {
       if (!sameOrigin(req)) return fail(403);
       return translation.handle(req,res);
     }
-    if (!['/api/progress','/api/translation'].includes(req.url) || req.method !== 'POST') return fail(404);
+    if (!['/api/progress','/api/translation','/api/translation/dialogues'].includes(req.url) ||
+        req.method !== 'POST') return fail(404);
     if (req.headers['x-panel'] !== '1' || req.headers['content-type'] !== 'application/json' ||
         !sameOrigin(req)) return fail(403);
     let body;
@@ -127,7 +128,7 @@ function server(path,catalogPath = process.env.CATALOG,translationOptions) {
       }
       body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     } catch { return fail(400); }
-    if (req.url === '/api/translation') return translation.handle(req,res,body);
+    if (req.url !== '/api/progress') return translation.handle(req,res,body);
     const changes = body?.changes;
     let limits;
     try {

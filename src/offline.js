@@ -124,6 +124,27 @@
     }
   }
 
+  // Metadata is optional, including on translations saved before bubble detection.
+  function validateDialogues(boxes) {
+    function valid(box) {
+      if (!box) return false;
+      const {x,y,w,h} = box;
+      return [x,y,w,h].every(Number.isFinite) && x>=0 && y>=0 && w>0 && h>0 &&
+        x+w<=1 && y+h<=1;
+    }
+    if (!Array.isArray(boxes) || !boxes.length || boxes.length>512 ||
+        !boxes.every(box => valid(box) && (box.bubble===undefined || valid(box.bubble)))) return;
+    const rect = ({x,y,w,h}) => ({x,y,w,h});
+    return boxes.map(box => box.bubble ? {...rect(box),bubble:rect(box.bubble)} : rect(box));
+  }
+  function readDialogues(response) {
+    const raw = response.headers?.get('X-Panel-Dialogues');
+    if (!raw || raw.length > 3072) return;
+    try {
+      return validateDialogues(JSON.parse(raw));
+    } catch { /* Invalid metadata must not prevent reading the image. */ }
+  }
+
   async function decodePage(response,n,revision) {
     if (!response.redirected && [500,502,503,504].includes(response.status)) throw new NetworkError();
     if (response.status !== 200 || response.redirected ||
@@ -347,11 +368,24 @@
     // Translations belong to the requested edition, never to a visual alias.
     // Re-check ownership atomically: a late response must not undo removal.
     const translationRevision = (bookId,n) => state.revisions?.get(ruKey(bookId,n));
+    const translationDialogues = (bookId,n) => state.dialogues?.get(ruKey(bookId,n));
+    const pageDialogues = (bookId,n) => state.dialogues?.get(pageKey(bookId,n));
+    async function storePageDialogues(bookId,n,boxes) {
+      const key = pageKey(bookId,n);
+      if (!await ready || !has(bookId,n)) return;
+      await commit(data => {
+        if (present(data,key) && data.items.some(item =>
+          item.bookId===bookId && item.first<=n && n<=item.last)) {
+          (data.dialogues ??= new Map()).set(key,boxes);
+        }
+      });
+    }
     async function storeTranslation(bookId,n,response,revision) {
       if (!await ready || !has(bookId,n)) return;
       const previous = translationRevision(bookId,n);
       if (translated(bookId,n) && (!revision || previous===revision)) return;
       const blob = await decode(response,n,revision);
+      const boxes = readDialogues(response);
       await space();
       let added = 0, saved = false;
       await commit((data,pages) => {
@@ -364,6 +398,8 @@
         pages.put(blob,key);
         data.sizes.set(key,blob.size);
         if (revision) (data.revisions ??= new Map()).set(key,revision);
+        if (boxes) (data.dialogues ??= new Map()).set(key,boxes);
+        else data.dialogues?.delete(key);
         saved = true;
       },() => { free -= added; });
       if (saved) {
@@ -629,10 +665,12 @@
             if (retained.some(x => n >= x.first && n <= x.last)) continue;
             const key = pageKey(item.bookId,n);
             const translation = ruKey(item.bookId,n);
+            data.dialogues?.delete(key);
             if (data.sizes.has(translation)) {
               released += data.sizes.get(translation);
               data.sizes.delete(translation);
               data.revisions?.delete(translation);
+              data.dialogues?.delete(translation);
               pages.delete(translation);
             }
             const source = physical(data,key);
@@ -660,7 +698,8 @@
       }
     }
     return {ready,snapshot,subscribe,download,cancel,pauseRetry,remove,has,refresh,plan,pinArc,
-      translated,translationRevision,storeTranslation,
+      translated,translationRevision,translationDialogues,readDialogues,storeTranslation,
+      validateDialogues,pageDialogues,storePageDialogues,
       background,beginBackground,storeBackground,requestPause,finishBackground};
   }
 

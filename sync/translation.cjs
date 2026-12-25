@@ -6,12 +6,18 @@ const {dirname,join,resolve} = require('node:path');
 const {DatabaseSync} = require('node:sqlite');
 const {idOK} = require('./client.js');
 
-function runWorker(input,output,signal) {
+function runWorker(input,output,signal,detectOnly=false) {
   const python = process.env.PANEL_TRANSLATION_PYTHON || 'python3';
   const worker = process.env.PANEL_TRANSLATION_WORKER || join(__dirname,'../translation/worker.py');
   return new Promise((ok,fail)=>{
-    execFile(python,['-B',worker,input,output],{
-      windowsHide:true,timeout:180000,maxBuffer:65536,signal
+    const args = detectOnly ? ['--dialogues',input,output] : [input,output];
+    const env = {...process.env};
+    if (detectOnly) {
+      delete env.DEEPL_AUTH_KEY;
+      delete env.DEEPL_AUTH_KEY_FILE;
+    }
+    execFile(python,['-B',worker,...args],{
+      windowsHide:true,timeout:180000,maxBuffer:65536,signal,env
     },(err,_,stderr)=>{
       if (!err) return ok();
       // Do not expose subprocess diagnostics, input or credentials.
@@ -24,14 +30,42 @@ function json(res,code,body) {
   res.writeHead(code,{'Content-Type':'application/json','Cache-Control':'no-store'}).end(JSON.stringify(body));
 }
 
+function bounds({x,y,w,h}) {
+  if (![x,y,w,h].every(Number.isFinite) || x<0 || y<0 || w<=0 || h<=0 ||
+      x+w>1 || y+h>1) throw Error('invalid');
+  return {x,y,w,h};
+}
+
+function readGeometry(marker,hash) {
+  try {
+    const stat = lstatSync(marker,{throwIfNoEntry:false});
+    if (!stat?.isFile() || stat.size>65536) return;
+    const {sha256,dialogues} = JSON.parse(readFileSync(marker,'utf8'));
+    if (!Array.isArray(dialogues) || dialogues.length>512 || sha256!==hash) return;
+    // Whitelist only numeric geometry, never OCR text or other worker data.
+    return dialogues.map(box=>box.bubble===undefined ? bounds(box) :
+      {...bounds(box),bubble:bounds(box.bubble)});
+  } catch { /* Older and repaired images remain readable without geometry. */ }
+}
+
+function dialogueHeader(path,image) {
+  const boxes = readGeometry(path+'.dialogues.json',createHash('sha256').update(image).digest('hex'));
+  if (!boxes?.length) return;
+  const rich = JSON.stringify(boxes);
+  if (rich.length<=3072) return rich;
+  const compact = JSON.stringify(boxes.map(bounds));
+  if (compact.length<=3072) return compact;
+}
+
 module.exports = function translations(catalogPath,readCatalog,options={}) {
   const dir = options.dir ?? process.env.PANEL_TRANSLATION_DIR;
   const keyFile = options.keyFile ?? process.env.DEEPL_AUTH_KEY_FILE;
-  const enabled = dir && catalogPath && (keyFile || options.run || process.env.DEEPL_AUTH_KEY);
-  if (!enabled) return {handle:(_,res)=>json(res,503,{status:'disabled'}),close(){}};
+  const enabled = keyFile || options.run || process.env.DEEPL_AUTH_KEY;
+  if (!dir || !catalogPath) return {handle:(_,res)=>json(res,503,{status:'disabled'}),close(){}};
   const root = resolve(dirname(catalogPath));
   const cache = resolve(dir);
   const run = options.run || runWorker;
+  const detect = options.detect || ((input,dest,signal)=>runWorker(input,dest,signal,true));
   mkdirSync(cache,{recursive:true,mode:0o700});
   const db = new DatabaseSync(join(cache,'queue.sqlite'));
   // A single owner for this directory. The marks DB remains independent.
@@ -82,17 +116,82 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
       return [st.dev,st.ino,st.size,st.mtimeNs,st.ctimeNs].join(':');
     } catch { return null; }
   }
-  let busy = false,blocked,blockedVersion;
+  let busy = false,paidDrain = false,blocked,blockedVersion;
   function canTranslate() {
+    if (!enabled) return;
     const version = credentialVersion();
     if (version && blocked && version !== blockedVersion) blocked = undefined;
     return version;
   }
+
+  // Detection has no durable job or billing state. Only the result survives a restart.
+  // Share the CPU slot with translation and coalesce repeated polls for the same file.
+  const pending = new Map(), recent = new Map();
+  const geometryFile = hash=>join(cache,hash+'.geometry.json');
+  function dialogues(res,{id,page:n,...extra}) {
+    if (Object.keys(extra).length || !idOK(id) || !Number.isSafeInteger(n) ||
+        n<1 || !(readCatalog()?.get(id)>=n)) return json(res,400,{status:'invalid'});
+    const version = stamp(id,n);
+    if (!version) return json(res,404,{status:'missing'});
+    const job = get.get(id,n);
+    const current = job?.stamp===version ? job : null;
+    const key = id+'/'+n+':'+version;
+    const cached = recent.get(key);
+    const hash = current?.hash || cached?.hash;
+    if (hash) {
+      const boxes = readGeometry(geometryFile(hash),hash);
+      if (boxes) return json(res,200,{dialogues:boxes});
+    }
+    if (cached?.retryAfter>Date.now()) return json(res,503,{status:'failed'});
+    if (!pending.has(key) && current?.state!=='running') {
+      if (pending.size>=4) return json(res,429,{status:'busy'});
+      pending.set(key,{id,n,hash,version});
+      kick(false);
+    }
+    return json(res,202,{status:'pending'});
+  }
+
+  async function analyze(key,{id,n,hash,version}) {
+    try {
+      const input = file(id,n);
+      if (!(readCatalog()?.get(id)>=n) || stamp(id,n)!==version) return;
+      hash ??= createHash('sha256').update(await readFile(input)).digest('hex');
+      if (signal.signal.aborted || stamp(id,n)!==version) return;
+      const marker = geometryFile(hash);
+      if (!readGeometry(marker,hash)) {
+        await detect(input,marker,signal.signal);
+        if (!readGeometry(marker,hash)) throw Error('processing');
+      }
+      recent.set(key,{hash});
+    } catch {
+      recent.set(key,{hash,retryAfter:Date.now()+60000});
+    } finally {
+      pending.delete(key);
+      if (recent.size>128) recent.delete(recent.keys().next().value);
+    }
+  }
+
   async function drain() {
     if (busy || signal.signal.aborted) return;
     busy = true;
     try {
-      for (let job; !signal.signal.aborted && (job=takeNext());) {
+      while (!signal.signal.aborted) {
+        if (pending.size) {
+          const [key,request] = pending.entries().next().value;
+          const existing = get.get(request.id,request.n);
+          if (paidDrain && existing?.stamp===request.version && existing.state==='queued' &&
+              canTranslate() && !blocked) {
+            // An already scheduled translation publishes geometry before its paid call.
+            foreground = existing;
+            pending.delete(key);
+          } else {
+            await analyze(key,request);
+            continue;
+          }
+        }
+        if (!paidDrain) break;
+        const job = takeNext();
+        if (!job) break;
         const keyVersion = canTranslate();
         if (!keyVersion || blocked) break;
         const {id,n,stamp:version} = job;
@@ -133,10 +232,13 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
       }
     } finally {
       busy = false;
+      paidDrain = false;
       if (signal.signal.aborted) db.close();
     }
   }
-  function kick() {
+  function kick(translate=true) {
+    // A standalone poll cannot wake a paid queue paused for missing credentials.
+    if (translate) paidDrain = true;
     setImmediate(()=>drain().catch(()=>console.error('Panel translation queue unavailable')));
   }
   kick();
@@ -195,6 +297,8 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
     const fail = code=>json(res,code,{status:'failed'});
     try {
       const post = req.method==='POST';
+      if (post && req.url==='/api/translation/dialogues') return dialogues(res,body ?? {});
+      if (!enabled) return json(res,503,{status:'disabled'});
       if (!post && req.url.startsWith('/api/translation?')) {
         const query = new URLSearchParams(req.url.slice(req.url.indexOf('?')));
         const ids = query.get('ids')?.split(',');
@@ -234,7 +338,7 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
         if (!accepted) return fail(404);
         const n = single ? body.page : body.priority;
         if (n && get.get(id,n)?.state==='queued') foreground = {id,n};
-        if (!busy && !blocked && next.get()) kick();
+        if (!blocked && next.get()) kick();
       }
       if (single) {
         const job = get.get(id,pages[0]);
@@ -244,7 +348,10 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
           if (job.state==='failed') return json(res,503,{status:'failed',error:job.error});
           return json(res,202,{status:job.state});
         }
-        const image = await readFile(output(job.hash));
+        const path = output(job.hash);
+        const image = await readFile(path);
+        const dialogues = dialogueHeader(path,image);
+        if (dialogues) res.setHeader('X-Panel-Dialogues',dialogues);
         return res.writeHead(200,{'Content-Type':'image/jpeg','Cache-Control':'no-store',
           'X-Content-Type-Options':'nosniff','Cross-Origin-Resource-Policy':'same-origin'}).end(image);
       }

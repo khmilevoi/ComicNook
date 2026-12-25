@@ -1,12 +1,13 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {mkdtempSync,mkdirSync,writeFileSync,rmSync} = require('node:fs');
+const {mkdtempSync,mkdirSync,writeFileSync,readFileSync,rmSync} = require('node:fs');
+const {createHash} = require('node:crypto');
 const {tmpdir} = require('node:os');
 const {join} = require('node:path');
 const {setTimeout:pause} = require('node:timers/promises');
 const server = require('./server.cjs');
 
-async function setup(t,run,withKeyFile=false) {
+async function setup(t,run,withKeyFile=false,detect) {
   const dir = mkdtempSync(join(tmpdir(),'panel-translation-'));
   const catalog = join(dir,'index.json');
   const keyFile = withKeyFile ? join(dir,'mock-secret') : undefined;
@@ -23,7 +24,7 @@ async function setup(t,run,withKeyFile=false) {
   t.after(async()=>{ await close();rmSync(dir,{recursive:true,force:true}); });
   const restart = async()=>{
     await close();
-    api = server(':memory:',catalog,{dir:run?join(dir,'cache'):null,run,keyFile});
+    api = server(':memory:',catalog,{dir:run||detect?join(dir,'cache'):null,run,keyFile,detect});
     await new Promise(resolve=>api.listen(0,'127.0.0.1',resolve));
   };
   await restart();
@@ -39,8 +40,104 @@ async function setup(t,run,withKeyFile=false) {
     }
     assert.fail('Queue did not settle');
   };
-  return {get,post,restart,wait,source,keyFile};
+  const geometry = (page,extra={},headers={})=>request('/dialogues',{method:'POST',
+    headers:{'X-Panel':'1','Content-Type':'application/json',...headers},
+    body:JSON.stringify({id:'book',page,...extra})});
+  const ready = async page=>{
+    for (let i=0;i<100;i++) {
+      const response = await geometry(page);
+      if (response.status!==202) return response;
+      await pause(15);
+    }
+    assert.fail('Detection did not settle');
+  };
+  return {get,post,restart,wait,source,keyFile,geometry,ready};
 }
+
+function saveGeometry(input,out,dialogues) {
+  const sha256 = createHash('sha256').update(readFileSync(input)).digest('hex');
+  writeFileSync(out,JSON.stringify({sha256,dialogues}));
+}
+
+test('standalone detection is keyless, coalesced and cached by original content only',async t=>{
+  const box = {x:.2,y:.2,w:.1,h:.1,bubble:{x:.1,y:.1,w:.4,h:.3}};
+  let calls = 0;
+  const {geometry,ready,restart,source,post} = await setup(t,null,false,async(input,out)=>{
+    calls++;
+    await pause(20);
+    saveGeometry(input,out,[{...box,text:'private',bubble:{...box.bubble,secret:'private'}}]);
+  });
+  assert.equal((await post({page:1})).status,503);
+  assert.equal((await geometry(1,{},{'X-Panel':'0'})).status,403);
+  assert.equal((await geometry(1,{},{Origin:'https://other.invalid'})).status,403);
+  for (const n of [0,5,'1',null]) assert.equal((await geometry(n)).status,400);
+  assert.equal((await geometry(1,{id:'../bad'})).status,400);
+  assert.equal((await geometry(1,{intent:'reading'})).status,400);
+  assert.equal((await geometry(4)).status,404);
+  assert.equal(calls,0);
+  assert.equal((await geometry(1)).status,202);
+  for (const response of await Promise.all([ready(1),ready(1),ready(3)])) {
+    assert.equal(response.status,200);
+    assert.deepEqual(await response.json(),{dialogues:[box]});
+  }
+  await restart();
+  assert.deepEqual(await (await ready(1)).json(),{dialogues:[box]});
+  assert.equal(calls,1);
+  writeFileSync(source(1),'replacement');
+  assert.equal((await ready(1)).status,200);
+  assert.equal(calls,2);
+});
+
+test('detection shares the translation CPU slot and consumes its result before rendering',async t=>{
+  const started = Promise.withResolvers(),release = Promise.withResolvers();
+  let calls=0;
+  const {geometry,ready,post,wait} = await setup(t,async(input,out)=>{
+    saveGeometry(input,out.replace(/\.jpg$/,'.geometry.json'),[]);
+    started.resolve();
+    await release.promise;
+    writeFileSync(out,'result');
+  },false,async(input,out)=>{calls++;saveGeometry(input,out,[]);});
+  await post({page:1});
+  await started.promise;
+  try {
+    assert.deepEqual(await (await geometry(1)).json(),{dialogues:[]});
+    assert.equal((await geometry(2)).status,202);
+    await pause(20);
+    assert.equal(calls,0);
+  } finally {release.resolve();}
+  assert.deepEqual(await (await ready(2)).json(),{dialogues:[]});
+  assert.equal(calls,1);
+  await wait({ready:[1]});
+});
+
+test('invalid detector output does not leak or cause repeated worker launches',async t=>{
+  let calls=0;
+  const {ready,geometry} = await setup(t,null,false,async(input,out)=>{
+    calls++;
+    saveGeometry(input,out,[{x:0,y:0,w:1,h:1,bubble:{x:.5,y:0,w:1,h:1}}]);
+  });
+  assert.equal((await ready(1)).status,503);
+  assert.deepEqual(await (await geometry(1)).json(),{status:'failed'});
+  assert.equal(calls,1);
+});
+
+test('shutdown cancels standalone detection and does not enqueue a paid retry',async t=>{
+  const started = Promise.withResolvers(), aborted = Promise.withResolvers();
+  let paid=0;
+  const {geometry,restart,wait} = await setup(t,async()=>{paid++;},false,async(_,__,signal)=>{
+    started.resolve();
+    await new Promise((_,reject)=>signal.addEventListener('abort',()=>{
+      aborted.resolve();
+      reject(Error('cancelled'));
+    }));
+  });
+  assert.equal((await geometry(1)).status,202);
+  await started.promise;
+  await restart();
+  await aborted.promise;
+  await wait({});
+  assert.equal(paid,0);
+});
 
 test('a configured secret must exist, becomes live on push and rotation unlocks explicit retries',async t=>{
   let calls=0;
@@ -86,6 +183,40 @@ test('only repaired ready images advertise a valid digest and allow a versioned 
   assert.deepEqual((await (await get('?ids=book')).json()).book.revisions,{1:hash});
   assert.equal(await (await get('/book/1.jpg?revision='+hash)).text(),'fixed');
   assert.equal((await get('/book/1.jpg?revision=bad')).status,404);
+});
+
+test('translation serves only valid geometry matching the exact JPEG, even after restart',async t=>{
+  let output;
+  const {post,get,wait,restart} = await setup(t,async(_,out)=>{output=out;writeFileSync(out,'result');});
+  await post({page:1});
+  await wait({ready:[1]});
+  const marker = output+'.dialogues.json';
+  const box = {x:.1,y:.3,w:.4,h:.2};
+  const sha256 = require('node:crypto').createHash('sha256').update('result').digest('hex');
+  const metadata = JSON.stringify({sha256,dialogues:[{...box,text:'private'}]});
+  const header = 'x-panel-dialogues';
+  writeFileSync(marker,metadata);
+  await restart();
+  for (const response of [await get('/book/1.jpg'),await post({page:1})]) {
+    assert.deepEqual(JSON.parse(response.headers.get(header)),[box]);
+    assert.equal(await response.text(),'result');
+  }
+  const rich = {...box,bubble:{x:0,y:.2,w:.7,h:.4}};
+  writeFileSync(marker,JSON.stringify({sha256,dialogues:[rich]}));
+  assert.deepEqual(JSON.parse((await get('/book/1.jpg')).headers.get(header)),[rich]);
+  writeFileSync(marker,JSON.stringify({sha256,dialogues:Array(50).fill(rich)}));
+  assert.deepEqual(JSON.parse((await get('/book/1.jpg')).headers.get(header)),Array(50).fill(box));
+  for (const invalid of ['{',' '.repeat(4097),JSON.stringify({sha256,dialogues:[{...box,w:1}]})]) {
+    writeFileSync(marker,invalid);
+    const response = await get('/book/1.jpg');
+    assert.equal(response.headers.get(header),null);
+    assert.equal(await response.text(),'result');
+  }
+  writeFileSync(marker,metadata);
+  writeFileSync(output,'repaired');
+  const repaired = await get('/book/1.jpg');
+  assert.equal(repaired.headers.get(header),null);
+  assert.equal(await repaired.text(),'repaired');
 });
 
 test('translation is opt-in and disabled by default',async t=>{

@@ -8,7 +8,42 @@
     const boxes=[];
     scan(false);
     scan(true);
+    for (const box of boxes) if (supplemental(box)) box.supplemental=true;
     return boxes.sort((a,b)=>a.y-b.y || a.x-b.x);
+
+    // Keep only strong evidence when supplementing a model result. Snow,
+    // jewellery and highlights often pass the general-purpose lettering scan.
+    function supplemental({x,y,w,h}) {
+      const l=Math.round(x*W),r=Math.round((x+w)*W);
+      const t=Math.round(y*H),b=Math.round((y+h)*H);
+      const area=(r-l)*(b-t);
+      if (r-l<em*2 || b-t<em || area>em*em*200) return false;
+      let light=0,dark=0,strokes=0,colourStrokes=0;
+      for (let row=t;row<b;row++) {
+        let black=false,colour=false,runs=0,coloured=0;
+        for (let col=l;col<r;col++) {
+          const i=4*(row*W+col);
+          const lo=Math.min(data[i],data[i+1],data[i+2]);
+          const hi=Math.max(data[i],data[i+1],data[i+2]);
+          // A dominant channel separates bright coloured type from warm
+          // highlights on metal and skin, which have two strong channels.
+          const middle=data[i]+data[i+1]+data[i+2]-lo-hi;
+          const inked=hi<100, saturated=hi>130 && middle*2<hi;
+          if (lo>205) light++;
+          if (inked) dark++;
+          if (inked && !black) runs++;
+          if (saturated && !colour) coloured++;
+          black=inked;
+          colour=saturated;
+        }
+        if (runs>=3) strokes++;
+        if (coloured>=4) colourStrokes++;
+      }
+      // Short black words in a light balloon, or outlined coloured lettering
+      // with repeated strokes across most of its height.
+      return (light>area*.67 && dark>area*.045 && strokes>=(b-t)*.14) ||
+        (dark>area*.12 && light>area*.035 && colourStrokes>(b-t)*.55);
+    }
 
     // Reuse both page-sized buffers for light lettering on dark captions.
     function scan(inverse) {

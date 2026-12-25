@@ -19,12 +19,14 @@ from modules.utils.download import ModelDownloader, ModelID
 from modules.utils.image_utils import generate_mask
 
 
-def local_models():
+def local_models(detect_only=False):
     # CT normally writes into a per-user cache and tries to download missing files.
     # Point its resolver at a flat read-only installation. Fail before any paid call.
     root = Path(os.environ.get("PANEL_CT_MODELS", STAGE / "ct-models")).resolve()
     for model in (ModelID.RTDETR_INT8_ONNX, ModelID.COMIC_PPOCR_DET,
                   ModelID.PPOCR_V5_REC_EN_MOBILE, ModelID.MIGAN_PIPELINE_ONNX):
+        if detect_only and model == ModelID.MIGAN_PIPELINE_ONNX:
+            continue
         spec = replace(ModelDownloader.registry[model], save_dir=str(root))
         if model == ModelID.MIGAN_PIPELINE_ONNX:
             # The CT registry omits a digest for the original GitHub release.
@@ -61,25 +63,32 @@ def fit_text(draw, text, font, width, height):
 
 
 class ComicPage:
-    def __init__(self, path):
+    def __init__(self, path, *, detect_only=False):
         with Image.open(path) as source:
             if source.format != "JPEG" or source.width * source.height > 32_000_000:
                 raise ValueError("Invalid source page")
             self.image = np.array(source.convert("RGB"))
         default = ("C:/Windows/Fonts/comic.ttf" if os.name == "nt"
                    else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
-        self.font = ImageFont.truetype(os.environ.get("PANEL_CT_FONT", default), 24)
-        local_models()
+        if not detect_only:
+            self.font = ImageFont.truetype(os.environ.get("PANEL_CT_FONT", default), 24)
+        local_models(detect_only)
         detector = RTDetrV2ONNXDetection()
         detector.initialize()
         blocks = detector.detect(self.image)
         ocr = PPOCRv5Engine()
         ocr.initialize(lang="en")
         self.blocks = []
+        self.unread_bubbles = []
         for block in ocr.process_image(self.image, blocks):
             block.text = " ".join(block.text.split())
-            if re.search(r"[a-zA-Z]", block.text) and not re.search(r"https?://|www\.", block.text, re.I):
+            if re.search(r"https?://|www\.", block.text, re.I):
+                continue
+            if re.search(r"[a-zA-Z]", block.text):
                 self.blocks.append(block)
+            elif block.bubble_xyxy is not None and block.lines:
+                # The detector and line finder agree, even if OCR missed a short reply.
+                self.unread_bubbles.append(block)
         self.blocks.sort(key=lambda block: (block.xyxy[1], block.xyxy[0]))
         self.inpainter = None
 

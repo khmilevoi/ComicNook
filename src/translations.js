@@ -18,13 +18,21 @@
       const data = await response.json();
       return ['ready','pending','failed'].find(key => data[key].includes(page));
     }
+    async function readImage(response) {
+      return {blob:await response.blob(),dialogues:store.readDialogues(response)};
+    }
+    async function image(id,page,signal) {
+      const response = await request(path(id,page),{signal});
+      if (!response.ok) throw Error();
+      return readImage(response);
+    }
     async function queue(id,page,signal,retry = false) {
       const response = await request(endpoint,{...post({id,page,...(retry && {retry:true})}),signal});
       if (response.status === 202) return 'pending';
       if (response.status === 429) return 'busy';
       if (response.status === 503) return (await response.json()).status;
       if (response.status !== 200 || !/^image\/jpeg\b/i.test(response.headers.get('Content-Type'))) return 'failed';
-      return response.blob();
+      return readImage(response);
     }
 
     // The current rolling window can also catch up on reconnect. Never
@@ -216,7 +224,7 @@
       },delay);
       timer.unref?.();
     }
-    return {path,queue,check,confirmRetry,sync,watch,resume,smart,refresh,status:id => messages.get(id)};
+    return {path,image,queue,check,confirmRetry,sync,watch,resume,smart,refresh,status:id => messages.get(id)};
   }
   if (typeof module !== 'undefined') { module.exports={create};return; }
   const api = root.PanelTranslations = create(root.PanelOffline,root);

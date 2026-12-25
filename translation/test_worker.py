@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,9 +24,12 @@ class WorkerTests(unittest.TestCase):
 
     def test_stylised_lettering_before_translation(self):
         source, target = self.cache/"in.jpg", self.cache/"out.jpg"
+        source.write_bytes(b"source")
         texts = ["YE5.", "IN THE SHADOW OF THE WOBLD TBEE LIE5 THE REALM a5GaRD.",
                  "IT I5 BULED BY THE ALL-FATHER, ODIN. BO--"]
-        page = Mock(blocks=[Mock(text=text) for text in texts])
+        page = Mock(image=Mock(shape=(100, 200, 3)), unread_bubbles=[], blocks=[
+            Mock(text=text, bubble_xyxy=None, xyxy=(10, 10, 50, 40)) for text in texts
+        ])
         page.render.return_value = b"translated"
         self.enterContext(patch.dict(os.environ, {"DEEPL_AUTH_KEY": "test-key"}, clear=True))
         self.enterContext(patch.dict("sys.modules", {"comic_page": Mock(ComicPage=lambda _: page)}))
@@ -42,6 +46,54 @@ class WorkerTests(unittest.TestCase):
         for text in ("WO--", "HELLO, WO--", "IT IS RULED BY ODIN. WO--"):
             self.assertEqual(worker.correct_ocr(text), text)
         self.assertEqual(worker.correct_ocr("IT I5 BULED BY ODIN. WO."), "IT IS RULED BY ODIN. WO.")
+
+    def test_dialogue_geometry_reuses_detection_and_keeps_text_bounds(self):
+        source, target = self.cache/"in.jpg", self.cache/"out.jpg"
+        source.write_bytes(b"source")
+        bubble = (20, 10, 80, 40)
+        page = Mock(image=Mock(shape=(100, 200, 3)), unread_bubbles=[], blocks=[
+            Mock(text="Hello", bubble_xyxy=bubble, xyxy=(30, 20, 40, 30)),
+            Mock(text="World", bubble_xyxy=bubble, xyxy=(50, 20, 60, 30)),
+            Mock(text="Later", bubble_xyxy=None, xyxy=(-1, 70, 50, 101)),
+            Mock(text="Empty", bubble_xyxy=None, xyxy=(50, 90, 50, 100)),
+        ])
+        page.render.return_value = b"translated"
+        self.enterContext(patch.dict(os.environ, {"DEEPL_AUTH_KEY": "test-key"}, clear=True))
+        comic = Mock(ComicPage=Mock(return_value=page))
+        self.enterContext(patch.dict("sys.modules", {"comic_page": comic}))
+        self.post.return_value = reply("Привет", "Мир", "Позже", "Пусто")
+        worker.process(source, target)
+        comic.ComicPage.assert_called_once_with(source)
+        self.post.assert_called_once()
+        outer = {"x": .1, "y": .1, "w": .3, "h": .3}
+        boxes = [{"x": .15, "y": .2, "w": .05, "h": .1, "bubble": outer},
+                 {"x": .25, "y": .2, "w": .05, "h": .1, "bubble": outer},
+                 {"x": 0, "y": .7, "w": .25, "h": .3}]
+        for marker, image in [("out.jpg.dialogues.json", target), ("out.geometry.json", source)]:
+            self.assertEqual(json.loads((self.cache/marker).read_bytes()), {
+                "sha256": hashlib.sha256(image.read_bytes()).hexdigest(), "dialogues": boxes,
+            })
+
+    def test_standalone_geometry_never_translates_or_requires_a_key(self):
+        source, target = self.cache/"in.jpg", self.cache/"out.geometry.json"
+        source.write_bytes(b"source")
+        bubble = Mock(text="", xyxy=(20, 20, 40, 30), bubble_xyxy=(10, 10, 50, 40))
+        page = Mock(image=Mock(shape=(100, 100, 3)), unread_bubbles=[bubble], blocks=[
+            Mock(text=text, bubble_xyxy=None, xyxy=(10, 60, 50, 80))
+            for text in ("THWOP!", "BEE-DOOP", "THUNK", "WHAAAM!", "ZZZZZ", "WLAAM IEAA")
+        ])
+        comic = Mock(ComicPage=Mock(return_value=page))
+        with patch.dict(os.environ, {}, clear=True), patch.dict("sys.modules", {"comic_page": comic}):
+            with patch("sys.argv", ["worker.py", "--dialogues", str(source), str(target)]):
+                self.assertEqual(worker.main(), 0)
+        comic.ComicPage.assert_called_once_with(source, detect_only=True)
+        page.render.assert_not_called()
+        self.post.assert_not_called()
+        for text in ("NOOO!", "WHO ARE YOU?", "GO ON", "TOO LATE"):
+            self.assertFalse(worker.sound_effect(text))
+        self.assertEqual(json.loads(target.read_bytes())["dialogues"], [
+            {"x": .2, "y": .2, "w": .2, "h": .1, "bubble": {"x": .1, "y": .1, "w": .4, "h": .3}},
+        ])
 
     def test_ocr_preserves_codes_numbers_and_names(self):
         for text in ("BO--", "HELLO, BO--", "CODE YE5.", "I5-2500", "A5GARD-5", "555", "LIE5"):
@@ -84,7 +136,9 @@ class WorkerTests(unittest.TestCase):
         keyfile = self.cache/"secret"
         keyfile.write_text("test-key\n", encoding="utf-8")
         self.enterContext(patch.dict(os.environ, {"DEEPL_AUTH_KEY_FILE": str(keyfile)}, clear=True))
-        page = Mock(blocks=[Mock(text="hello")])
+        page = Mock(image=Mock(shape=(100, 200, 3)), unread_bubbles=[], blocks=[
+            Mock(text="hello", bubble_xyxy=None, xyxy=(10, 10, 50, 40))
+        ])
         self.enterContext(patch.dict("sys.modules", {"comic_page": Mock(ComicPage=lambda _: page)}))
         self.post.return_value = reply("Привет")
         page.render.side_effect = [RuntimeError(), b"translated"]
@@ -100,6 +154,7 @@ class WorkerTests(unittest.TestCase):
         page.blocks = []
         worker.process(source, target)
         self.assertEqual(target.read_bytes(), b"untouched")
+        self.assertEqual(json.loads((self.cache/"out.jpg.dialogues.json").read_bytes())["dialogues"], [])
         self.assertEqual(self.post.call_count, 1)
 
     @unittest.skipUnless(os.environ.get("PANEL_TEST_PAGE"), "Provide a local English comic JPEG")

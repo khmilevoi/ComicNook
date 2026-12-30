@@ -11,7 +11,7 @@ const catalog = createHash('sha256').update(index).digest('hex');
 const directory = process.argv[2] || process.env.PANEL_LIBRARY_PROFILE;
 if (!directory) throw Error('Укажите папку профиля библиотеки');
 const profile = readProfile(directory);
-const sources = ['book-arcs', 'editions']
+const sources = ['arcs/book-arcs', 'books/editions']
   .map(scriptSource).join('\n');
 const ranges = runInNewContext(sources + `
   const defaults = profile.defaults || [];

@@ -30,7 +30,7 @@ export async function buildPanel(directory) {
   }
 
   const replacements = new Map([
-    ['analysis.js', ['/* DETECTORS */', read('panels.js') + '\n;\n' + read('dialogues.js')]],
+    ['analysis.js', ['/* DETECTORS */', read('analysis/panels.js') + '\n;\n' + read('analysis/dialogues.js')]],
     ['profile.js', ['/* LIBRARY_PROFILE */{}', "JSON.parse(document.getElementById('libraryProfile').textContent)"]],
     ['matches.js', ['/* MATCH_DATA */null', '__PANEL_MATCHES__']],
     ['retry.js', ['/* PAGE_SIZES */null', '__PANEL_SIZES__']],
@@ -120,7 +120,7 @@ export async function buildPanel(directory) {
 
   const styled = inject(source, 'style', '/* FONTS */', faces.join('\n')).replace(
     '</style>',
-    () => readFileSync('src/arc-view.css', 'utf8') + '\n</style>',
+    () => read('arcs/arc-view.css') + '\n</style>',
   );
 
   const app = await bundle('main.ts');

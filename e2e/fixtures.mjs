@@ -1,4 +1,4 @@
-import { exampleProfile } from '../test/profile.cjs';
+import { exampleProfile } from '../test/helpers/profile.cjs';
 import { test as base, expect } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';

@@ -1,5 +1,5 @@
-import './sw.js';
-import './matches.js';
-import './offline.js';
-import './retry.js';
-import './background-worker.js';
+import './offline/sw.js';
+import './offline/matches.js';
+import './offline/offline.js';
+import './offline/retry.js';
+import './offline/background-worker.js';

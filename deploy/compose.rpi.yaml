@@ -50,7 +50,7 @@ services:
       - ../sync/jev-review.cjs:/app/jev-review.cjs:ro
       - ../sync/jev-layout.cjs:/app/jev-layout.cjs:ro
       - ../sync/jev-layout.py:/app/jev-layout.py:ro
-      - ../src/panels.js:/app/panels.js:ro
+      - ../src/analysis/panels.js:/app/panels.js:ro
       - type: bind
         source: ../.secrets
         target: /run/panel-secrets

@@ -112,6 +112,12 @@ python tools/reviewed.py publish ./issue --expect none
 
 Marvel links open the official site. Panel does not receive your Marvel password or subscription reading position. The browser may load cover previews from external servers. See [sources and third-party terms](CREDITS.md).
 
+## Структура проекта
+
+Клиент находится в [src/](src/). У библиотеки, читалки, загрузок и других частей
+приложения свои каталоги. [Карта модулей](README.ru.md#структура-проекта) показывает,
+где искать код и проверки каждой части.
+
 ## Tests
 
 Use Python 3.11+ for translation tests. On Linux or macOS, run

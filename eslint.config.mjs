@@ -26,7 +26,7 @@ export default defineConfig(
     },
   },
   {
-    files: ['src/offline.js'],
+    files: ['src/offline/offline.js'],
     // ID validation rejects control characters. Public errors mask storage details.
     rules: { 'no-control-regex': 'off', 'preserve-caught-error': 'off' },
   },

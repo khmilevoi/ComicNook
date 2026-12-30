@@ -13,7 +13,7 @@ $files = @(
   'sync/client.js', 'sync/server.cjs', 'sync/translation.cjs', 'sync/reviewed.cjs',
   'sync/analysis.cjs', 'sync/preparation.cjs',
   'sync/jev.cjs', 'sync/jev-geometry.cjs', 'sync/jev-review.cjs',
-  'sync/jev-layout.cjs', 'sync/jev-layout.py', 'src/panels.js',
+  'sync/jev-layout.cjs', 'sync/jev-layout.py', 'src/analysis/panels.js',
   'public/index.html', 'public/sw.js', 'public/manifest.webmanifest',
   'public/icon-192.png', 'public/icon-512.png', 'public/icon-maskable.png',
   'translation/Dockerfile', 'translation/.dockerignore', 'translation/requirements.txt',

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { validArc } from '../src/arc-metadata.js';
+import { validArc } from '../src/arcs/arc-metadata.js';
 import { readProfile } from './library-profile.mjs';
 
 export function assignArcs(existing, additions, profile = {}) {

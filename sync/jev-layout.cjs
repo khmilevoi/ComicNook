@@ -9,7 +9,7 @@ const { edit, valid } = require('./jev-geometry.cjs');
 // Only bounded, downsampled rasters cross this pipe.
 function detectRasters(bytes, detailed) {
   const { detect } = require(
-    existsSync(join(__dirname, 'panels.js')) ? './panels.js' : '../src/panels.js',
+    existsSync(join(__dirname, 'panels.js')) ? './panels.js' : '../src/analysis/panels.js',
   );
   let offset = 0;
   const limits = detailed ? [1536, 1088, 800, 576] : [800, 1088, 576];

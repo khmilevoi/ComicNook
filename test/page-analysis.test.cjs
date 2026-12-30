@@ -96,7 +96,7 @@ test('layout-only pages bypass Jev and can still be translated on request',async
   const page = {id:'sample',page:1};
   const response = await post(page,'jev/panels',{'X-Panel-SHA256':sha256});
   const expected = [{...full,polygon:[[0,0],[1,0],[.9,1],[0,1]]}];
-  assert.deepEqual(await response.json(),{sha256,version:'jev-1.16.0:layout-2',panels:expected,editorial:true});
+  assert.deepEqual(await response.json(),{sha256,version:'jev-1.16.0:layout-3',panels:expected,editorial:true});
   assert.equal((await post(page,'jev/panels',{'X-Panel-SHA256':'a'.repeat(64)})).status,409);
   assert.deepEqual(calls,[]);
   const report = await result(await submit());

@@ -39,7 +39,7 @@ test('Скачанные кадры доступны после перезагр
     ]);
     return route.fulfill({
       json: {
-        version: 'jev-1.16.0:layout-2',
+        version: 'jev-1.16.0:layout-3',
         sha256,
         panels: [
           { x: 0, y: 0, w: 1, h: 0.5 },

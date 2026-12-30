@@ -30,7 +30,7 @@ test('Ручной анализ обновляет кадры, облачка и
   }));
   await page.route('**/api/analysis/' + request, route => route.fulfill({ json: {
     id: 'orbit', page: 2, status: 'ready', sha256: 'a'.repeat(64),
-    version: 'jev-1.16.0:layout-2', panels, dialogues, revision,
+    version: 'jev-1.16.0:layout-3', panels, dialogues, revision,
   } }));
   const { button, posts } = await open(page);
   await expect(button).toHaveAccessibleName('Уточнить разметку и перевод');
@@ -59,7 +59,7 @@ test('Запоздалый анализ не меняет соседнюю ст�
     await gate.promise;
     await route.fulfill({ json: {
       id: 'orbit', page: 2, status: 'partial', sha256: 'b'.repeat(64),
-      version: 'jev-1.16.0:layout-2', panels, dialogues, error: 'paused',
+      version: 'jev-1.16.0:layout-3', panels, dialogues, error: 'paused',
     } });
   });
   const { button, posts } = await open(page);

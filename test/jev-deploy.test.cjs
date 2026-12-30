@@ -8,8 +8,10 @@ const source = path => readFileSync(join(__dirname,'..',path),'utf8');
 test('Panel release mounts Jev code read-only and keeps both keys out of the bundle', () => {
   const stage = source('tools/publish-panel-rpi.ps1').split('Push-Location')[0];
   const compose = source('deploy/compose.rpi.yaml');
-  for (const file of ['sync/reviewed.cjs','sync/analysis.cjs','sync/preparation.cjs',
-    'sync/jev.cjs','sync/jev-layout.cjs','sync/jev-layout.py','src/panels.js']) {
+  for (const file of [
+    'sync/reviewed.cjs','sync/analysis.cjs','sync/preparation.cjs','sync/jev.cjs','sync/jev-geometry.cjs',
+    'sync/jev-review.cjs','sync/jev-layout.cjs','sync/jev-layout.py','src/panels.js',
+  ]) {
     assert.ok(source(file).length);
     assert.ok(stage.includes("'" + file + "'"));
     assert.ok(compose.includes('../'+file+':/app/'+file.split('/')[1]+':ro'));

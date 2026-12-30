@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {mkdtempSync,mkdirSync,writeFileSync,rmSync,symlinkSync,renameSync} = require('node:fs');
+const {mkdtempSync,mkdirSync,writeFileSync,rmSync,symlinkSync,renameSync,lstatSync,statSync} = require('node:fs');
 const {join} = require('node:path');
 const {tmpdir} = require('node:os');
 const {DatabaseSync} = require('node:sqlite');
@@ -14,20 +14,33 @@ const full = {x:0,y:0,w:1,h:1};
 const split = [{...full,w:.5},{...full,x:.5,w:.5}];
 const jpg = Buffer.from([255,216,1,2,3]);
 const digest = page=>createHash('sha256').update(jpg).update(Buffer.from([page])).digest('hex');
-const layout = (page,panels)=>({panels,version:'jev-1.16.0:layout-2',sha256:digest(page)});
+const layout = (page,panels)=>({panels,version:'jev-1.16.0:layout-3',sha256:digest(page)});
 const background = {'X-Panel-Background':'1'};
 function example() {
-  return {jpeg:jpg,raw:[full],choices:{A:[[0,0,1000,1000]],B:[[0,0,500,1000],[500,0,1000,1000]]},
+  return {jpeg:jpg,overlay:jpg,raw:[full],choices:{A:[[0,0,1000,1000]],B:[[0,0,500,1000],[500,0,1000,1000]]},
+    alternates:{B:{raw:split,overlay:jpg,proposals:[]}},
     base:'A',proposals:[{name:'A',kind:'split',axis:'x',jpeg:jpg,remove:[0],insert:split}]};
 }
 function answer(input,label,confidence=.95,tokens=123) {
   const answers={};
-  for (const [name,{criteria}] of Object.entries(input.questions)) {
-    const choice=label || (name==='layout'?'A':'yes');
+  for (const [name,{type,criteria}] of Object.entries(input.questions)) {
+    if (type==='noul') {
+      const suitable=name==='usable' || name.startsWith('fit');
+      answers[name]={type,noul:name==='multiple' ? .5 : suitable ? .99 : .01};
+      continue;
+    }
+    assert.equal(type,'choice');
+    const choice=name==='count' ? 'two' : label || (name==='layout'?'A':'yes');
     const probabilities=Object.fromEntries(Object.keys(criteria).map(k=>[k,k===choice ? 1:0]));
-    answers[name]={choice,confidence,probabilities};
+    answers[name]={type,choice,confidence:name==='count' ? .4 : confidence,probabilities};
   }
   return Response.json({model:input.model,usage:{input_tokens:tokens},answers});
+}
+
+// Если проверка протокола отклонила запрос раньше нужного этапа,
+// тест должен завершиться с ошибкой, а не ждать вызова имитации.
+function reached(stage,request) {
+  return Promise.race([stage.promise,request.then(()=>assert.fail('Jev request finished too soon'))]);
 }
 
 async function setup(t,config={}) {
@@ -83,40 +96,39 @@ async function setup(t,config={}) {
   return {post,restart,usage,calls,dir,book,catalog,keyFile,detailed,cache,jev};
 }
 
-test('only final layouts of the same JPEG migrate once without spending Jev tokens',async t=>{
+test('Jev v3 ignores final layouts from both older protocols and reuses only the new result',async t=>{
   let prepared=0;
   const {post,restart,usage,calls,cache}=await setup(t,{geometry:{apply,prepare(){
     prepared++;
     return {...example(),compatibleWithLayout1:true};
   }}});
   cache(1,1,'A',[full]);
-  cache(2,1,'A',null);
-  assert.deepEqual(await (await post(undefined,background)).json(),layout(1,[full]));
+  cache(2,2,'A',[full]);
+  assert.deepEqual(await (await post(undefined,background)).json(),layout(1,split));
   await restart();
-  assert.deepEqual(await (await post()).json(),layout(1,[full]));
+  assert.deepEqual(await (await post()).json(),layout(1,split));
   assert.equal(prepared,1);
-  assert.deepEqual(usage(),[]);
-  assert.equal(calls.length,0);
-  for (const page of [2,3]) {
-    assert.deepEqual(await (await post({id:'book',page})).json(),layout(page,split));
-  }
+  assert.deepEqual(usage(),[246]);
+  assert.equal(calls.length,2);
+  assert.deepEqual(await (await post({id:'book',page:2})).json(),layout(2,split));
+  assert.deepEqual(usage(),[492]);
   assert.equal(calls.length,4);
 });
 
-test('old geometry never shadows a new detector path, missing flag or pending v2 choice',async t=>{
+test('incomplete v1 and v2 decisions never skip the new overview, regardless of detector flags',async t=>{
   const flags=[false,undefined,true];
   const {post,calls,cache}=await setup(t,{geometry:{apply,prepare(){
     return {...example(),compatibleWithLayout1:flags.shift()};
   }}});
   for (const page of [1,2,3]) {
-    cache(page,1,'A',[full]);
-    if (page===3) cache(page,2,'A',null);
+    if (page!==2) cache(page,1,'B',null);
+    if (page!==1) cache(page,2,'B',null);
     assert.deepEqual(await (await post({id:'book',page})).json(),layout(page,split));
   }
-  assert.equal(calls.length,5);
+  assert.equal(calls.length,6);
 });
 
-test('a concurrent detailed result takes precedence over a compatible old layout',async t=>{
+test('a concurrent detailed result takes precedence over obsolete v1 and v2 layouts',async t=>{
   const started=Promise.withResolvers(),release=Promise.withResolvers();
   const {post,detailed,calls,cache}=await setup(t,{geometry:{apply,async prepare(bytes,signal,manual){
     if (!manual) {
@@ -126,9 +138,10 @@ test('a concurrent detailed result takes precedence over a compatible old layout
     return {...example(),compatibleWithLayout1:true};
   }}});
   cache(1,1,'A',[full]);
+  cache(1,2,'A',[full]);
   const pending=post();
-  await started.promise;
   try {
+    await reached(started,pending);
     assert.deepEqual((await detailed()).panels,split);
   } finally { release.resolve(); }
   assert.deepEqual(await (await pending).json(),layout(1,split));
@@ -151,7 +164,19 @@ test('Jev accepts only existing physical catalog pages on the same origin',async
   assert.equal(missing.status,404);
   assert.equal(missing.headers.get('X-Panel-Missing'),'1');
   renameSync(book,join(dir,'elsewhere'));
-  symlinkSync(join(dir,'elsewhere'),book,'junction');
+  try {
+    symlinkSync(join(dir,'elsewhere'),book,'junction');
+  } catch (error) {
+    if (process.platform!=='win32' || error.code!=='EPERM') throw error;
+    // В изолированной Windows нельзя создавать junction. Проверяем на
+    // реальном каталоге-ссылке pnpm, не меняя содержимое зависимостей.
+    const root=require.resolve.paths('preact').find(path=>
+      lstatSync(join(path,'preact'),{throwIfNoEntry:false})?.isSymbolicLink());
+    assert.ok(root && statSync(join(root,'preact')).isDirectory());
+    await assert.rejects(createJev.source(root,'preact',1), /Jev unavailable/);
+    // Тот же запрет на не-каталог проверяем и через HTTP.
+    writeFileSync(book,'not a directory');
+  }
   assert.equal((await post()).status,503);
   writeFileSync(catalog,'bad');
   assert.equal((await post()).status,503);
@@ -169,7 +194,15 @@ test('Jev coalesces work, stores normalized panels by image hash and checks fres
   for (const response of pages) assert.deepEqual(await response.json(),layout(1,split));
   assert.equal(prepared,1);
   assert.equal(calls.length,2);
-  assert.deepEqual(Object.keys(calls[0].questions),['layout']);
+  const {questions}=calls[0];
+  assert.deepEqual(Object.keys(questions).sort(),
+    ['count','extra','fitB','inset','layout','missing','multiple','tilted','usable']);
+  for (const name of ['extra','fitB','inset','missing','multiple','tilted','usable'])
+    assert.equal(questions[name].type,'noul');
+  assert.equal(questions.layout.type,'choice');
+  assert.equal(questions.count.type,'choice');
+  assert.deepEqual(Object.keys(questions.count.criteria).sort(),
+    ['five','four','many','one','six','three','two']);
   const ref=calls[1].questions.A.instructions.crop;
   assert.equal(calls[1].assets[ref].data_base64,jpg.toString('base64'));
   await restart();
@@ -191,15 +224,20 @@ test('Jev skips forced choices and irrelevant crop calls and respects native con
   let n=0;
   const {post,calls}=await setup(t,{geometry:{apply,prepare(){
     const page=example();
-    if (++n<=2) delete page.choices.B;
+    if (++n<=2) {
+      delete page.choices.B;
+      delete page.alternates.B;
+    }
     if (n===1) page.proposals=[];
     return page;
   }},reply:data=>answer(data,data.questions.layout?'B':'yes',.79)});
   for (const page of [1,2,3]) {
     const response=await post({id:'book',page});
-    assert.deepEqual(await response.json(),layout(page,page===3 ? split:[full]));
-    assert.equal(calls.length,page-1);
+    assert.deepEqual(await response.json(),layout(page,[full]));
+    assert.equal(calls.length,2*(page-1));
   }
+  assert.ok(calls[0].questions.multiple && !calls[0].questions.layout);
+  assert.ok(calls[2].questions.layout);
 });
 
 test('Jev reserves before each call, persists UTC limits and resumes only the missing stage',async t=>{
@@ -258,7 +296,7 @@ test('detailed review bypasses cache, checks the selected geometry and records n
     geometry:{apply,prepare(bytes,signal,deep){
       modes.push(deep);
       const page=example();
-      if (deep) page.alternates={B:{raw:split,proposals:[
+      if (deep) page.alternates={B:{raw:split,overlay:jpg,proposals:[
         {name:'A',kind:'merge',axis:'x',jpeg:jpg,remove:[0,1],insert:[full]}
       ]}};
       return page;
@@ -291,8 +329,8 @@ test('a late ordinary response cannot replace a completed manual review',async t
     return answer(input,input.questions.layout ? 'A' : n===3 ? 'no' : 'yes');
   }});
   const pending=post();
-  await started.promise;
   try {
+    await reached(started,pending);
     assert.deepEqual((await detailed()).panels,[full]);
   } finally { block.resolve(); }
   assert.deepEqual(await (await pending).json(),layout(1,[full]));
@@ -312,10 +350,11 @@ test('one manual review can run beside a download and reader',async t=>{
     once(){},writeHead(status){ assert.equal(status,200); return this; },end(){}
   },{id:'book',page},page===1 ? {'x-panel-background':'1'} : {});
   const download=ordinary(1);
-  await started.promise;
-  const reader=ordinary(2);
-  await both.promise;
+  let reader;
   try {
+    await reached(started,download);
+    reader=ordinary(2);
+    await reached(both,reader);
     assert.deepEqual((await detailed(3)).panels,split);
   } finally { block.resolve(); }
   await Promise.all([download,reader]);
@@ -351,22 +390,25 @@ test('downloaded JPEG must match before charging or using the cache, aliases sha
 
 test('background work leaves a reader slot and cached layouts remain available at capacity',async t=>{
   const block=Promise.withResolvers(),started=Promise.withResolvers(),both=Promise.withResolvers();
+  let reading=false;
   const {post,calls}=await setup(t,{async reply(input,n){
     if (n===2) started.resolve();
     if (n===3) both.resolve();
-    if (n>=2) await block.promise;
+    if ((n===2 || (n===3 && reading)) && input.questions.layout) await block.promise;
     return answer(input,'B');
   }});
   const cached={id:'book',page:3},second={id:'book',page:2};
   assert.equal((await post(cached)).status,200);
   const first=post(undefined,background);
-  await started.promise;
-  const busy=await post(second,background);
-  assert.equal(busy.status,429);
-  assert.equal(busy.headers.get('Retry-After'),'3');
-  const reader=post(second);
-  await both.promise;
+  let reader;
   try {
+    await reached(started,first);
+    const busy=await post(second,background);
+    assert.equal(busy.status,429);
+    assert.equal(busy.headers.get('Retry-After'),'3');
+    reading=true;
+    reader=post(second);
+    await reached(both,reader);
     assert.equal((await post(cached)).status,200);
     assert.equal((await post(cached,background)).status,200);
   } finally { block.resolve(); }
@@ -386,7 +428,7 @@ test('server background shares an active reader by JPEG and finishes after disco
   }});
   const response=new EventEmitter();
   const reader=jev(response,{id:'book',page:1},{});
-  await started.promise;
+  await reached(started,reader);
   writeFileSync(join(book,'2.jpg'),Buffer.concat([jpg,Buffer.from([1])]));
   const signal=new AbortController().signal;
   const job=jev.background({id:'book',page:2},signal);

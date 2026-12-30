@@ -3,6 +3,7 @@
 const { execFile } = require('node:child_process');
 const { existsSync, readFileSync } = require('node:fs');
 const { join } = require('node:path');
+const { edit, valid } = require('./jev-geometry.cjs');
 
 // Run the same detector as the browser outside the HTTP server's event loop.
 // Only bounded, downsampled rasters cross this pipe.
@@ -28,10 +29,23 @@ function detectRasters(bytes, detailed) {
 }
 
 function prepare(imageBytes, signal, detailed = false) {
+  const args = [process.execPath, __filename];
+  if (detailed) args.push('--detailed');
+  return runLayout(imageBytes, signal, args, detailed ? 24 : 8);
+}
+
+async function refine(imageBytes, signal, settings) {
+  // Длина JSON в байтах отделяет настройки от бинарного оригинала.
+  const metadata = Buffer.from(JSON.stringify(settings));
+  if (metadata.length > 1024 * 1024) throw new Error('Invalid refinement settings');
+  const header = Buffer.alloc(4);
+  header.writeUInt32LE(metadata.length);
+  return runLayout(imageBytes, signal, ['--refine'], 8, [header, metadata]);
+}
+
+function runLayout(imageBytes, signal, args, limitMiB, prefix = []) {
   const python =
     process.env.PANEL_TRANSLATION_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
-  const args = ['-B', join(__dirname, 'jev-layout.py'), process.execPath, __filename];
-  if (detailed) args.push('--detailed');
   const env = { OPENBLAS_NUM_THREADS: '1', OMP_NUM_THREADS: '1' };
   for (const name of [
     'PATH',
@@ -50,14 +64,15 @@ function prepare(imageBytes, signal, detailed = false) {
     const failed = () => reject(new Error('Layout preparation failed'));
     const child = execFile(
       python,
-      args,
-      { signal, timeout: 60000, maxBuffer: (detailed ? 24 : 8) * 1024 * 1024, env, windowsHide: true },
+      ['-B', join(__dirname, 'jev-layout.py'), ...args],
+      { signal, timeout: 60000, maxBuffer: limitMiB * 1024 * 1024, env, windowsHide: true },
       (err, output) => {
         if (err) return failed();
         try {
           const layout = JSON.parse(output);
-          layout.jpeg = Buffer.from(layout.jpeg, 'base64');
+          if (!prefix.length) layout.jpeg = Buffer.from(layout.jpeg, 'base64');
           for (const option of [layout, ...Object.values(layout.alternates || {})]) {
+            option.overlay = Buffer.from(option.overlay, 'base64');
             for (const p of option.proposals) p.jpeg = Buffer.from(p.jpeg, 'base64');
           }
           resolve(layout);
@@ -68,6 +83,7 @@ function prepare(imageBytes, signal, detailed = false) {
     );
     if (child.stdin) {
       child.stdin.on('error', failed);
+      for (const bytes of prefix) child.stdin.write(bytes);
       child.stdin.end(imageBytes);
     }
   });
@@ -79,7 +95,7 @@ function accepts(proposal, answer) {
   if (
     ![yes, no, confidence].every((n) => Number.isFinite(n) && n >= 0 && n <= 1) ||
     confidence < 0.8 ||
-    yes === no ||
+    Math.abs(yes - no) + Number.EPSILON < 0.2 ||
     Math.abs(yes + no - 1) > 0.01
   )
     return false;
@@ -88,30 +104,21 @@ function accepts(proposal, answer) {
     : proposal.kind === 'merge' && choice === 'no' && no > yes;
 }
 
-function apply({ raw, choices, base, proposals }, { choice = base, answers = {} } = {}) {
-  if (choice !== base) {
-    if (!Object.hasOwn(choices, choice)) return raw;
-    return choices[choice].map(([l, t, r, b]) => ({
-      x: l / 1000,
-      y: t / 1000,
-      w: (r - l) / 1000,
-      h: (b - t) / 1000,
-    }));
-  }
-  // Crop questions only refer to the unrounded original. Apply disjoint
-  // edits at their original indices, in the detector's reading order.
-  const replace = new Map();
-  for (const p of proposals
+function evaluate({ raw, proposals = [] }, answers = {}) {
+  const accepted = proposals
     .filter((p) => accepts(p, answers?.[p.name]))
     .sort(
       (a, b) =>
         answers[b.name].confidence - answers[a.name].confidence || a.name.localeCompare(b.name),
-    )) {
-    if (p.remove.some((i) => replace.has(i))) continue;
-    for (const i of p.remove) replace.set(i, []);
-    replace.set(Math.min(...p.remove), p.insert);
-  }
-  return raw.flatMap((box, i) => replace.get(i) ?? [box]);
+    );
+  return edit(raw, accepted);
+}
+
+function apply(layout, { choice = layout.base, answers } = {}) {
+  // Координаты в тысячных служат только для сравнения вариантов.
+  const selected = choice === layout.base ? layout : layout.alternates?.[choice];
+  if (!valid(selected?.raw)) return layout.raw;
+  return evaluate(selected, answers).panels;
 }
 
 if (require.main === module) {
@@ -119,4 +126,4 @@ if (require.main === module) {
   process.stdout.write(JSON.stringify(result));
 }
 
-module.exports = { prepare, apply };
+module.exports = { prepare, refine, evaluate, apply };

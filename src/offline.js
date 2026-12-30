@@ -14,7 +14,7 @@
     (Number.isSafeInteger(pages[id]) ? '/'+pages[id]+'.jpg?cover' : '/cover.jpg');
   const pageKey = (bookId,n) => bookId + '/' + n;
   const ruKey = (bookId,n) => 'ru:' + pageKey(bookId,n);
-  const panelVersion = 'jev-1.16.0:layout-2';
+  const panelVersion = 'jev-1.16.0:layout-3';
   const sha256 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
   // Keep the original JPEG hash across optional WebP compression without
   // holding a second image or changing the blob interface used by the worker.

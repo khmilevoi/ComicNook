@@ -46,6 +46,8 @@ services:
       - ../sync/reviewed.cjs:/app/reviewed.cjs:ro
       - ../sync/analysis.cjs:/app/analysis.cjs:ro
       - ../sync/jev.cjs:/app/jev.cjs:ro
+      - ../sync/jev-geometry.cjs:/app/jev-geometry.cjs:ro
+      - ../sync/jev-review.cjs:/app/jev-review.cjs:ro
       - ../sync/jev-layout.cjs:/app/jev-layout.cjs:ro
       - ../sync/jev-layout.py:/app/jev-layout.py:ro
       - ../src/panels.js:/app/panels.js:ro

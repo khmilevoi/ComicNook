@@ -17,6 +17,7 @@ import shlex
 import subprocess
 import tempfile
 
+import library_profile
 import publish_library as publisher
 
 STAGE = publisher.STAGE
@@ -150,14 +151,15 @@ def normalize_additions(existing, additions):
     # Тот же расчёт, что при первичной сборке каталога. Node запускается только локально.
     result = subprocess.run(
         ["node", str(Path(__file__).with_name("catalog-arcs.mjs"))],
-        input=json.dumps({"existing": existing, "additions": additions}).encode(),
+        input=json.dumps({"existing": existing, "additions": additions,
+                          "profile": library_profile.read(STAGE)}).encode(),
         stdout=subprocess.PIPE, check=True,
     )
     return records(result.stdout)
 
 
 def prepare(manifest="additions.json"):
-    if not re.fullmatch(r"(additions|doomsday|partial-[a-z0-9-]+)\.json", manifest):
+    if not re.fullmatch(r"(additions|partial-[a-z0-9-]+)\.json", manifest):
         raise ValueError("Invalid manifest filename")
     original = read(CATALOG)
     existing = records(original)

@@ -1,42 +1,19 @@
-// В этих изданиях единица чтения и скачивания — вся книга, включая обложку.
-// Номера в каталоге не задают порядок чтения. Третий том идёт от 12 к 1.
-function numbered(prefix,count,digits,reverse = false) {
-  return Array.from({length:count},(_,index) =>
-    prefix + String(reverse ? count-index : index+1).padStart(digits,'0'));
-}
+import { profile } from './profile.js';
 
-const invisibles = {
-  key:'local:the-invisibles',
-  collected:'local:the-invisibles-collected',
-  deluxe:'local:the-invisibles-deluxe',
-  extras:'local:the-invisibles-extras',
-  preview:'the-invisibles-v1-preview',
-  secondPreview:'the-invisibles-v2-preview',
-  kingMob:'the-invisibles-king-mob'
-};
-const firstVolume = numbered('the-invisibles-v1-',25,3);
-function invisiblesEdition(key) {
-  if (key === invisibles.collected || key === invisibles.deluxe) return invisibles.collected;
-  if (key === invisibles.key || key === 'local:the-invisibles-v1') return invisibles.key;
+const curatedArcs = profile.curatedArcs || [];
+const routeGroups = profile.routeGroups || [];
+const routeByKey = new Map();
+for (const group of routeGroups) {
+  for (const route of group.routes) {
+    for (const id of [route.id,route.source,...(route.aliases || [])]) {
+      if (id) routeByKey.set('local:'+id,{group,route});
+    }
+  }
 }
-
-const curatedArcs = [
-  {id:'transmetropolitan',title:'Transmetropolitan',books:numbered('transmetropolitan-',10,2)},
-  {id:'the-invisibles',title:'The Invisibles',issuesOnly:true,children:[
-    {id:'the-invisibles-v1',title:'The Invisibles · Том 1',books:[
-      invisibles.preview,...firstVolume.slice(0,4),invisibles.kingMob,...firstVolume.slice(4)
-    ]},
-    {id:'the-invisibles-v2',title:'The Invisibles · Том 2',
-      books:[invisibles.secondPreview,...numbered('the-invisibles-v2-',22,3)]},
-    {id:'the-invisibles-v3',title:'The Invisibles · Том 3',books:numbered('the-invisibles-v3-',12,3,true)}
-  ]},
-  {id:'the-invisibles-deluxe',title:'The Invisibles · Deluxe Edition',
-    books:['the-invisibles-deluxe-1','the-invisibles-deluxe-2']},
-  ...['kingdom-come-30','pax-americana-directors-cut','x-men-days-of-future-past',
-    'x-men-god-loves-man-kills','new-x-men-epic-1','wolverine-weapon-x-gallery',
-    'official-guide'].map(id => ({id,books:[id],
-      issuesOnly:id === 'pax-americana-directors-cut' || id === 'official-guide'}))
-];
+function routeEdition(key) {
+  const match = routeByKey.get(key);
+  if (match) return 'local:'+match.route.id;
+}
 
 const ids = arc => arc.books || arc.children.flatMap(ids);
 const bookArcs = [...curatedArcs];
@@ -95,4 +72,4 @@ function connectBookArcs(books) {
   return alternatives;
 }
 
-export { bookArcs, wholeBookIds, issueOnlyIds, invisibles, invisiblesEdition, connectBookArcs };
+export { bookArcs, wholeBookIds, issueOnlyIds, routeGroups, routeByKey, routeEdition, connectBookArcs };

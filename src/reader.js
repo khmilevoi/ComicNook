@@ -62,6 +62,10 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
       const stored = window.PanelOffline?.pageDialogues?.(id,page);
       if (stored) return updateDialogues(stored,true);
       if (offline()) return;
+      const preparing = layoutQueue.prepare(active,page);
+      if (preparing) await preparing;
+      if (controller.signal.aborted || offline() || !layoutQueue.known(active) ||
+          layoutQueue.reviewedPage(active,page)) return;
       const boxes = await requestDialogues(id,page,controller.signal);
       if (!controller.signal.aborted && boxes) updateDialogues(boxes,true);
     } catch { /* Local analysis remains available without the detector service. */ }
@@ -909,23 +913,23 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
     current = Math.max(1,Math.min(active.pages,Math.trunc(n)||1));
     // Physical covers are numbered pages, including on resume and reverse turns.
     pageLayout = layoutQueue.reviewedPage(active,current);
-    localFront = !!pageLayout?.cover;
     const chapter = chapterAt(current);
+    const localCover = opening && chapter?.source.page===current && !!chapter.issue.localIssue;
+    localFront = localCover || !!pageLayout?.cover;
     if (opening && chapter?.source.page === current) {
       // Local chapter thumbnails are derived from the first physical page.
       // Keep that page full-size and don't insert a second, smaller copy.
-      localFront ||= !!chapter.issue.localIssue;
       failedCover = null;
       issueCover = coverArt(chapter);
     }
     const preparing = !issueCover && layoutQueue.prepare(active,current);
     // JPEG загружается параллельно. Поздний ответ меняет только следующее открытие.
     let deadline;
-    const prepared = preparing && Promise.race([preparing,new Promise(resolve => {
+    const prepared = preparing && mode.value!=='page' && Promise.race([preparing,new Promise(resolve => {
       deadline = window.setTimeout(resolve,650);
     })]).finally(()=>window.clearTimeout(deadline));
     const watchTranslation = !fromSync && !issueCover;
-    if (!watchTranslation || pageLayout?.editorial===active.id) translator?.watch();
+    if (!watchTranslation || !layoutQueue.known(active) || pageLayout?.editorial===active.id) translator?.watch();
     else translator?.watch(active.id,current,chapter?.source,false);
     panel.dataset.page = current;
     panel.dataset.bookId = active.id;
@@ -963,11 +967,23 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
     next.onload = async () => {
       if (next !== image || !active) return;
       next.onload = next.onerror = null;
+      const updateLayout = () => {
+        pageLayout = layoutQueue.reviewedPage(active,current);
+        localFront = localCover || !!pageLayout?.cover;
+      };
       if (prepared) {
         await prepared;
         if (next !== image || !active) return;
-        pageLayout = layoutQueue.reviewedPage(active,current);
-        localFront ||= !!pageLayout?.cover;
+        updateLayout();
+      } else if (preparing) {
+        // Постраничный режим не зависит от карты. Пришедшая позже разметка
+        // пригодится при переходе к кадрам, без перемещения активной камеры.
+        updateLayout();
+        preparing.then(()=>{
+          if (next!==image || !active || mode.value!=='page') return;
+          updateLayout();
+          refineControl();
+        });
       }
       paper.classList.remove('loading');
       if (!issueCover && !pageLayout) {
@@ -988,7 +1004,7 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
           if (next!==image || !active) return;
           const book = active;
           const reviewed = n=>layoutQueue.reviewedPage(book,n)?.editorial===book.id;
-          if (reviewed(current)) translator.watch();
+          if (!layoutQueue.known(book) || reviewed(current)) translator.watch();
           else translator.watch(book.id,current,chapter?.source,true,reviewed);
         };
         if (preparing) preparing.then(watch);

@@ -1,18 +1,15 @@
-"""Prepare the two local PDFs for Panel. Requires Pillow and pypdfium2."""
+"""Prepare PDFs configured in imports.json for Panel. Requires Pillow and pypdfium2."""
 
 import json
 from concurrent.futures import ProcessPoolExecutor
 from io import BytesIO
 from pathlib import Path
 
+import library_profile
 import pypdfium2 as pdf
 from PIL import Image, ImageChops, ImageStat
 
 STAGE = Path(__file__).resolve().parents[1] / ".panel-stage"
-BOOKS = [
-    ("thors", "Thors", "1108821983-Thors-secret-wars-Aaron-Jason-z-library-sk-1lib-sk-z-lib-sk-pdf.pdf", 138),
-    ("secret-wars", "Secret Wars", "580303673-Marvel-Secret-Wars-by-Jonathan-Hickman.pdf", 282),
-]
 
 
 def render(page, height):
@@ -50,19 +47,20 @@ def verify(page, image, original_jpeg, number):
 
 
 def prepare(book):
-    key, title, filename, count = book
+    key, title, filename, count = book["id"], book["title"], book["file"], book["pages"]
+    original_jpeg = book["mode"] == "jpeg"
     source = Path.home() / "Downloads" / filename
     target = STAGE / "library" / key
-    target.mkdir(parents=True, exist_ok=True)
+    target.mkdir(parents=True, exist_ok=False)
     doc = pdf.PdfDocument(source)
     if len(doc) != count:
         raise ValueError(f"{title}: unexpected page count")
     for number, page in enumerate(doc, 1):
         try:
-            if key == "secret-wars":
+            if original_jpeg:
                 data = single_jpeg(page)
             else:
-                # Thors is a layered scan. Composite the foreground + background.
+                # Layered scan. Composite the foreground + background.
                 scan = render(page, 2500)
                 out = BytesIO()
                 scan.save(out, "JPEG", quality=91, subsampling=0)
@@ -72,7 +70,7 @@ def prepare(book):
                 if number != 1:
                     image.draft("RGB", (200, 180))
                 image.load()
-                verify(page, image, key == "secret-wars", number)
+                verify(page, image, original_jpeg, number)
                 if number == 1:
                     image.thumbnail((480, 900), Image.Resampling.LANCZOS)
                     image.save(target / "cover.jpg", "JPEG", quality=92, subsampling=0)
@@ -88,6 +86,9 @@ def prepare(book):
 
 
 if __name__ == "__main__":
+    books = library_profile.books(STAGE, "pdfs")
+    if any(row["mode"] not in ("jpeg", "render") for row in books):
+        raise ValueError("Invalid PDF mode")
     with ProcessPoolExecutor(max_workers=2) as pool:
-        records = list(pool.map(prepare, BOOKS))
+        records = list(pool.map(prepare, books))
     (STAGE / "pdfs.json").write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")

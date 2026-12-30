@@ -1,5 +1,6 @@
 import { defaults } from './app.js';
-import { bookArcs, invisibles, invisiblesEdition } from './book-arcs.js';
+import { bookArcs, routeByKey, routeEdition } from './book-arcs.js';
+import { guideConfig } from './profile.js';
 
 // The guide defines the order *within* each chapter, including crossovers.
 // Group consecutive chapters without separating the interleaved series.
@@ -37,107 +38,85 @@ function arcTree(books) {
     map.delete(key);
     return items;
   }
-  const chapter = (id,key,title = key) => leaf(id,title,take(chapters,key));
-  const side = (key,title) => leaf('side-'+key,title,take(extras,key));
-  const opening = branch('opening','Путь к Бесконечности',
-    chapter('incursions','Столкновение миров'),
-    side('hickman-avengers-1','Bobby and Sam in Mojoworld'),
-    chapter('world','Мир Мстителей'),
-    chapter('infinity','Бесконечность'));
-  const countdown = branch('countdown','Путь к Секретным войнам',
-    chapter('aftermath','После Бесконечности'),
-    chapter('sin','Первородный грех'),
-    chapter('specials','Дополнительная история'),
-    chapter('society','Великое общество'),
-    side('avengers-world','Avengers World'),
-    chapter('time','Время на исходе'));
-  const parallel = branch('battleworld','Мир битв',
-    chapter('battleworld-2015','Мир битв','Secret Wars: Battleworld'),
-    side('secret-wars-journal','Secret Wars Journal'),
-    side('thors','Thors'), side('siege','Siege'),
-    side('inhumans','Inhumans: Attilan Rising'),
-    side('civil-war','Civil War'), side('planet-hulk','Planet Hulk'),
-    side('armor-wars','Armor Wars'), side('weirdworld','Weirdworld'),
-    side('marvel-zombies','Marvel Zombies'), side('ghost-racers','Ghost Racers'),
-    side('red-skull','Red Skull'), side('future-imperfect','Future Imperfect'),
-    side('marvel-1872','1872'));
-  // The local prologue is bound after the finale in both print editions.
-  const start = chapter('secret-start','Секретные войны','Начало Секретных войн');
-  start.books.unshift(...(take(extras,'secret-wars') || []));
-  const wars = branch('secret','Секретные войны',start,parallel,
-    chapter('finale','Финал Секретных войн'));
+  function guideNode({id,title,children,chapter,extra,before = []}) {
+    if (children) return branch(id,title,...children.map(guideNode));
+    const first = before.flatMap(key => take(extras,key) || []);
+    const items = chapter ? take(chapters,chapter) : take(extras,extra);
+    return leaf(id,title || chapter,[...first,...(items || [])]);
+  }
   function localArc({id,title,children,books}) {
     if (children) return branch(id,title,...children.map(localArc));
     const items = books.flatMap(key => take(extras,key) || []);
     return leaf(id,title || items[0]?.title,items);
   }
-  return branch('root','Все арки',opening,countdown,wars,
+  return branch('root','Все арки',...guideConfig.tree.map(guideNode),
     ...Array.from(chapters,([title,items]) => leaf('chapter-'+title,title,items)),
     ...bookArcs.map(localArc),
     ...Array.from(extras,([key,items]) => leaf('side-'+key,items[0].series || items[0].title,items)),
     leaf('other','Вне арок',other));
 }
 
-// У расширенного маршрута своя очередь. Старые local:* и doom:* не меняют состав.
 function extendedArc(local) {
   const children = local.children.filter(node => !bookArcs.some(arc => arc.id === node.id));
   const books = children.flatMap(child => child.books);
   if (!books.some(issue => issue.localIssue)) return null;
-  return {id:'extended',title:'Думсдей с дополнениями',children,books};
+  return {id:'extended',title:guideConfig.extended,children,books};
 }
 
-// Физический каталог хранит все издания. В каждом маршруте только одна версия
-// первого тома. Начиная со второго тома оба маршрута используют те же выпуски.
-function invisiblesRoutes(board) {
-  const series = board.children.find(node => 'local:'+node.id === invisibles.key);
-  const deluxe = board.children.find(node => 'local:'+node.id === invisibles.deluxe);
-  if (!deluxe) return series ? [series] : [];
-  const preview = series?.books.find(issue => issue.id === 'local-'+invisibles.preview+'-1');
-  const first = {...deluxe,title:'The Invisibles · Том 1 · Deluxe Edition',
-    books:preview ? [preview,...deluxe.books] : deluxe.books};
-  const children = [first,...(series?.children || []).filter(node => node.id !== 'the-invisibles-v1')];
-  const collected = {id:'the-invisibles-collected',title:'The Invisibles · Deluxe Edition',
-    children,books:children.flatMap(child => child.books)};
-  return series ? [series,collected] : [collected];
+// A route can replace a volume with a collected edition and reuse the other volumes.
+function routesFor(board,group) {
+  const series = board.children.find(node => node.id === group.id);
+  return group.routes.flatMap(route => {
+    const source = board.children.find(node => node.id === (route.source || route.id));
+    if (!source) return [];
+    if (!route.replace) return [{...source,...route}];
+    const prologue = (route.prepend || []).map(id =>
+      series?.books.find(issue => issue.id === 'local-'+id+'-1')).filter(Boolean);
+    const volume = {...source,title:route.subtitle || source.title,books:[...prologue,...source.books]};
+    const children = [...(series?.children || [])];
+    const index = children.findIndex(node => node.id === route.replace);
+    if (index < 0) children.unshift(volume);
+    else children[index] = volume;
+    return [{...route,children,books:children.flatMap(child => child.books)}];
+  });
 }
 
-function readingTree(board,edition) {
-  const routes = invisiblesRoutes(board);
-  if (!routes.length) return board;
-  const selected = routes.find(node => 'local:'+node.id === invisiblesEdition(edition)) || routes[0];
-  const children = [];
-  for (const node of board.children) {
-    if (node.id === 'the-invisibles' || node.id === 'the-invisibles-deluxe') {
-      if (!children.includes(selected)) children.push(selected);
-    } else children.push(node);
-  }
+function readingTree(board,choice) {
+  const seen = new Set();
+  const children = board.children.flatMap(node => {
+    const group = routeByKey.get('local:'+node.id)?.group;
+    if (!group) return [node];
+    if (seen.has(group)) return [];
+    seen.add(group);
+    const routes = routesFor(board,group);
+    const selected = routeEdition(choice(group));
+    return routes.find(item => 'local:'+item.id === selected) || routes[0] || [];
+  });
   return {...board,children,books:children.flatMap(child => child.books)};
 }
 
-function arcCatalog(guide,local,edition = invisibles.key) {
+function arcCatalog(issues,local,choice = () => undefined) {
   function route(node,name) {
     return {...node,id:name+':'+node.id,children:node.children.map(child => route(child,name))};
   }
-  const doom = route(arcTree(guide),'doom');
-  doom.title = 'Думсдей';
+  const main = route(arcTree(issues),guideConfig.key);
+  main.title = guideConfig.title;
   const board = arcTree(local);
   const extended = extendedArc(board);
   const children = [];
-  if (doom.books.length) {
-    if (extended) doom.related = [route(extended,'local')];
-    children.push(doom);
+  if (main.books.length) {
+    if (extended) main.related = [route(extended,'local')];
+    children.push(main);
   } else if (extended) children.push(route(extended,'local'));
-  const editions = invisiblesRoutes(board).map(node => route(node,'local'));
-  const selected = editions.find(item => item.id === invisiblesEdition(edition)) || editions[0];
-  for (const node of board.children) {
-    if (!bookArcs.some(arc => arc.id === node.id)) continue;
-    if (node.id === 'the-invisibles' || node.id === 'the-invisibles-deluxe') {
-      if (!children.some(entry => entry.id === invisibles.key)) {
-        children.push({...selected,id:invisibles.key,title:'The Invisibles',readingKey:selected.id,editions});
-      }
-    } else children.push(route(node,'local'));
+  for (const node of readingTree(board,choice).children) {
+    const group = routeByKey.get('local:'+node.id)?.group;
+    if (group) {
+      const editions = routesFor(board,group).map(item => route(item,'local'));
+      children.push({...route(node,'local'),id:'local:'+group.id,title:group.title,
+        heading:group.heading,readingKey:'local:'+node.id,editions});
+    } else if (bookArcs.some(arc => arc.id === node.id)) children.push(route(node,'local'));
   }
   return {id:'catalog',title:'Все арки',children};
 }
 
-export { arcTree, arcCatalog, extendedArc, invisiblesRoutes, readingTree };
+export { arcTree, arcCatalog, extendedArc, routesFor, readingTree };

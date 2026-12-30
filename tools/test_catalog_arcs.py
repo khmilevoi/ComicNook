@@ -16,7 +16,8 @@ class PrepareCatalogTest(unittest.TestCase):
             backup = json.dumps([original]).encode()
             previous = library.digest(backup)
             (stage / f"index.before.{previous}.json").write_bytes(backup)
-            with (patch.multiple(library, STAGE=stage, CATALOG=catalog),
+            with (patch.object(library.library_profile, "read", return_value={}),
+                  patch.multiple(library, STAGE=stage, CATALOG=catalog),
                   patch.object(library.publisher, "validate_books") as validate,
                   patch.object(library, "remote") as remote):
                 for fields in ({}, {"arc": {"id": "orbit"}}):
@@ -39,7 +40,8 @@ class PrepareCatalogTest(unittest.TestCase):
                 {"id": "next", "title": "Продолжение", "pages": 2, "arc": {"id": "orbit"}},
             ]
             manifest.write_text(json.dumps(rows), encoding="utf-8")
-            with (patch.multiple(library, STAGE=stage, CATALOG=catalog),
+            with (patch.object(library.library_profile, "read", return_value={}),
+                  patch.multiple(library, STAGE=stage, CATALOG=catalog),
                   patch.object(library.publisher, "validate_books", return_value={}),
                   patch.object(library, "remote") as remote):
                 library.prepare()

@@ -4,8 +4,8 @@ const button = (parent, name) => parent.getByRole('button', { name, exact: true 
 const title = 'Transmetropolitan';
 
 async function catalog(page, origin, partial = false) {
-  const books = [{ id: 'transmetropolitan-01', title, pages: 3 }];
-  if (partial) books.push({ id: 'new-avengers-vol-1', title: 'Мстители', pages: 303 });
+  const books = [{ id: 'city-01', title, pages: 3 }];
+  if (partial) books.push({ id: 'orbit-vol-1', title: 'Мстители', pages: 303 });
   await page.route(origin + '/library/index.json', (route) => route.fulfill({ json: books }));
   const art = await page.request.get(origin + '/library/orbit/1.jpg');
   await page.route(origin + '/library/**/*.jpg*', (route) => route.fulfill({ response: art }));
@@ -56,7 +56,7 @@ test('Выбор загрузки, смена режима в активной �
   await open(page, start, title);
   await smart.click();
   await closed(page);
-  await expect(page).toHaveURL('/#read/transmetropolitan-01/1');
+  await expect(page).toHaveURL('/#read/city-01/1');
   await expect(page.locator('#pageImage')).toHaveJSProperty('naturalWidth', 800);
   await button(page, 'В библиотеку').click();
   const manage = button(nav, 'Настройки арки');
@@ -122,7 +122,7 @@ test('Онлайн без загрузки, переход к следующей
   await snapshot(page, dialog, 'online');
   await button(dialog, 'Начать чтение').click();
   await closed(page);
-  expect(await page.evaluate(() => window.resumedArc)).toBe('doom:incursions');
+  expect(await page.evaluate(() => window.resumedArc)).toBe('guide:incursions');
   await button(page, 'На плате').click();
   const settings = button(page, 'Настройки арки «' + name + '»');
   await expect(settings).toHaveText('Онлайн');
@@ -136,14 +136,14 @@ test('Онлайн без загрузки, переход к следующей
     window.smartIsRead = (book) => read.has(book.id);
     window.dispatchEvent(new Event('panel:arcs'));
   });
-  const next = button(page, 'Дальше · Мир Мстителей');
+  const next = button(page, 'Дальше · Южный путь');
   // У исходной кнопки «Дальше» нет aria-haspopup в отличие от двух других входов.
-  const following = await open(page, next, 'Мир Мстителей', false);
+  const following = await open(page, next, 'Южный путь', false);
   await button(following, 'Начать чтение').click();
   await closed(page);
-  expect(await page.evaluate(() => window.resumedArc)).toBe('doom:world');
+  expect(await page.evaluate(() => window.resumedArc)).toBe('guide:world');
   await expect(settings).toHaveCount(0);
-  await open(page, button(page, 'Настройки арки «Мир Мстителей»'), 'Мир Мстителей');
+  await open(page, button(page, 'Настройки арки «Южный путь»'), 'Южный путь');
   await button(following, 'Убрать из активных').click();
   await closed(page);
   expect(await page.evaluate(() => window.PanelArcs.queues())).toEqual([]);

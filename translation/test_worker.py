@@ -175,6 +175,41 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(list(self.cache.iterdir()), [])
 
     @patch("worker.time.sleep")
+    def test_provider_failure_diagnostics_never_repeat_ambiguous_charges(self, sleep):
+        broken = Mock(status_code=200)
+        broken.json.side_effect = ValueError("private response")
+        for result, reason, calls in [
+            (worker.requests.Timeout("private request"), "network", 1),
+            (broken, "bad_response", 1), (reply(), "bad_response", 1),
+            (reply(" "), "bad_response", 1), (reply("a", "b"), "bad_response", 1),
+            (Mock(status_code=429, headers={}), "rate_limit", 3),
+            (Mock(status_code=503, headers={}), "temporary", 3),
+            (Mock(status_code=502), "temporary", 1),
+            (Mock(status_code=429, headers={"Retry-After": "30"}), "rate_limit", 1),
+            (Mock(status_code=400), "unavailable", 1),
+        ]:
+            with self.subTest(reason=reason, calls=calls):
+                self.post.reset_mock()
+                sleep.reset_mock()
+                self.post.side_effect = [result] * calls
+                with self.assertRaises(worker.WorkerError) as error:
+                    worker.translate(["hello"], "test", self.cache)
+                self.assertEqual(str(error.exception), "unavailable")
+                self.assertEqual(error.exception.reason, reason)
+                self.assertEqual(self.post.call_count, calls)
+                self.assertEqual(sleep.call_count, calls - 1)
+                self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_manual_retry_reuses_completed_batches_after_network_failure(self):
+        texts = [str(n) for n in range(51)]
+        self.post.side_effect = [reply(*texts[:50]), worker.requests.Timeout(), reply("50")]
+        with self.assertRaises(worker.WorkerError):
+            worker.translate(texts, "test", self.cache)
+        self.assertEqual(worker.translate(texts, "test", self.cache), texts)
+        self.assertEqual(self.post.call_count, 3)
+        self.assertEqual(json.loads(self.post.call_args.kwargs["data"])["text"], ["50"])
+
+    @patch("worker.time.sleep")
     def test_transient_error(self, sleep):
         self.post.side_effect = [Mock(status_code=429, headers={"Retry-After": "2"}), reply("Привет")]
         self.assertEqual(worker.translate(["hello"], "test", self.cache), ["Привет"])

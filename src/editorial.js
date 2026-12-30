@@ -1,20 +1,14 @@
-import { arkham } from './arkham-data.js';
 import { reviewedLayout } from './reviewed-layout.js';
-
-// Идентификатор привязан к конкретному изданию, нумерация с физической обложки.
-const editions = new Map([[arkham.id,arkham.pages]]);
 
 function editorialLayout(book,page,sha256,remote) {
   if (!Number.isInteger(page) || page<1 || page>book.pages) return;
-  const pages = editions.get(book.id);
-  const manual = remote?.id===book.id && remote.count===book.pages && remote.pages[page];
-  const bundled = pages?.length===book.pages && pages[page-1];
-  const row = manual && (!sha256 || manual[0]===sha256) ? manual : bundled;
+  const row = remote?.id===book.id && remote.count===book.pages && remote.pages[page];
   if (!row || (sha256 && row[0]!==sha256)) return;
-  const [,frames,text] = row;
+  const [,frames,text,{ordered=true,cover=page===1,editorial=true}={}] = row;
   const layout = reviewedLayout([frames,text]);
-  layout.dialogues.forEach((box,index) => { box.readingIndex = index; });
-  return {...layout,editorial:book.id,cover:page===1};
+  if (ordered) layout.dialogues.forEach((box,index) => { box.readingIndex = index; });
+  if (editorial) layout.editorial = book.id;
+  return {...layout,cover};
 }
 
 function validRegion(row,frame) {
@@ -45,12 +39,16 @@ async function readEdition(response,book) {
       !data.pages || typeof data.pages!=='object' || Array.isArray(data.pages)) return;
   for (const [key,row] of Object.entries(data.pages)) {
     if (!/^[1-9]\d*$/.test(key) || Number(key)>book.pages ||
-        !Array.isArray(row) || row.length!==3) return;
-    const [sha,frames,text] = row;
+        !Array.isArray(row) || (row.length!==3 && row.length!==4)) return;
+    const [sha,frames,text,options={}] = row;
+    if (!options || typeof options!=='object' || Array.isArray(options) ||
+        Object.entries(options).some(([name,value]) =>
+          !['ordered','editorial','cover'].includes(name) || typeof value!=='boolean')) return;
     if (typeof sha!=='string' || !/^[a-f0-9]{64}$/.test(sha) ||
-        !Array.isArray(frames) || !frames.length || frames.length>128 ||
+        !Array.isArray(frames) || frames.length>128 ||
         !frames.every(box=>validRegion(box,true)) || !Array.isArray(text) ||
-        text.length>512 || !text.every(box=>validRegion(box,false))) return;
+        (!frames.length && text.length) || text.length>512 ||
+        !text.every(box=>validRegion(box,false))) return;
   }
   return data;
 }
@@ -61,7 +59,7 @@ function createEditorialStore(env,changed) {
   const online = () => env.navigator?.onLine!==false && !env.PanelDownloads?.offline;
   async function load(book) {
     const id = book.id, url = '/api/translation/'+id+'/layout';
-    const accept = (data,etag) => { snapshots.set(id,{data,etag}); changed(); };
+    const accept = (data,etag) => { snapshots.set(id,{data,etag}); changed(id); };
     let cache, etag = snapshots.get(id)?.etag;
     try {
       cache = await env.caches?.open('panel-editorial-v1');
@@ -83,9 +81,11 @@ function createEditorialStore(env,changed) {
       if (cache) await cache.put(url,response);
     }
   }
+  const supported = book => book?.local && env.fetch && /^https?:$/.test(env.location?.protocol) &&
+    /^[a-z0-9][a-z0-9-]{0,80}$/.test(book.id);
+  const known = book => !supported(book) || snapshots.get(book.id)?.data.count===book.pages;
   function prepare(book) {
-    if (!book?.local || !env.fetch || !/^https?:$/.test(env.location?.protocol) ||
-        !/^[a-z0-9][a-z0-9-]{0,80}$/.test(book.id)) return;
+    if (!supported(book)) return;
     const id = book.id;
     if (pending.has(id)) return pending.get(id);
     if (expires.get(id)>Date.now()) return;
@@ -94,7 +94,7 @@ function createEditorialStore(env,changed) {
     pending.set(id,job);
     return job;
   }
-  return {prepare,get:id=>snapshots.get(id)?.data,invalidate:()=>expires.clear()};
+  return {prepare,known,get:id=>snapshots.get(id)?.data,invalidate:()=>expires.clear()};
 }
 
 export { editorialLayout, createEditorialStore };

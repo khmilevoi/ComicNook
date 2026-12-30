@@ -324,11 +324,16 @@ function downloadGroups(items) {
       const prefix = !copy && storedIssue(item) ? copyName(item)+' · ' : '';
       row.translationPaused = window.PanelTranslations.paused(item.bookId);
       row.translationDisabled = offline || changingTranslation.has(item.bookId);
-      row.text = prefix + statusLine(item, window.PanelTranslations.status(item.id));
+      const {text,page,ready:serverReady} = window.PanelTranslations.details(item.id);
+      row.text = prefix + statusLine(item,text,serverReady);
+      if (page && item.ru<item.done) {
+        row.failedPage = {page,href:chapterURL({book:{id:item.bookId},page},false)};
+        if (state.active && serverReady>item.ru) row.text += ' · Сначала загружаются оригиналы';
+      }
     }
     if (downloading && state.background?.id === item.id) {
       const progress = backgroundProgress(item, transfers.meter);
-      row.text = progress.text;
+      row.text = row.failedPage ? progress.text+' · '+row.text : progress.text;
       row.max = progress.max ?? row.max;
       row.value = progress.value;
     }

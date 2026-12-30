@@ -1,17 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { bookArcs, wholeBookIds } from '../src/book-arcs.js';
 import { validArc } from '../src/arc-metadata.js';
-import { extraChapters } from '../src/extra-chapters.js';
+import { readProfile } from './library-profile.mjs';
 
-// Сборники «Думсдея», у которых нет дополнительных глав в extraChapters.
-const annotated = new Set([
-  ...wholeBookIds, ...Object.keys(extraChapters),
-  'new-avengers-vol-1', 'new-avengers-vol-2', 'battleworld-2025-tpb',
-  'hickman-avengers-2', 'hickman-avengers-3', 'hickman-avengers-4', 'hickman-avengers-5',
-]);
-
-export function assignArcs(existing, additions) {
+export function assignArcs(existing, additions, profile = {}) {
+  const annotated = new Set([
+    ...Object.keys(profile.extraChapters || {}),
+    ...(profile.volumes || []).flatMap(volume => volume.files),
+  ]);
   const known = new Map(existing.map(book => [book.id, book]));
   const titles = new Map([...existing, ...additions].map(book => [book.id, book.title]));
   const arcs = new Map();
@@ -20,12 +16,13 @@ export function assignArcs(existing, additions) {
       arcs.set(id, null);
       children.forEach(register);
     } else {
+      for (const book of books) annotated.add(book);
       arcs.set(id, {
         title: title ?? titles.get(books[0]), fixed: books.length, last: books.length, slots: new Map(),
       });
     }
   }
-  bookArcs.forEach(register);
+  profile.curatedArcs?.forEach(register);
 
   function place(book, input) {
     if (!input || typeof input !== 'object' || Array.isArray(input) ||
@@ -72,6 +69,6 @@ export function assignArcs(existing, additions) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const {existing, additions} = JSON.parse(readFileSync(0, 'utf8'));
-  process.stdout.write(JSON.stringify(assignArcs(existing, additions)));
+  const {existing, additions, profile = readProfile(process.env.PANEL_LIBRARY_PROFILE)} = JSON.parse(readFileSync(0, 'utf8'));
+  process.stdout.write(JSON.stringify(assignArcs(existing, additions, profile)));
 }

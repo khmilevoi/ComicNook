@@ -221,6 +221,63 @@ test('Ошибка страницы, повтор, отмена удаления
   expect(await savedPages(page)).toEqual([]);
 });
 
+test('Открытие первой страницы с ошибкой и подтверждение повтора только для неё', async ({
+  page,
+  context,
+  origin,
+}) => {
+  const posts = [];
+  const release = Promise.withResolvers();
+  const jpeg = await page.evaluate(
+    () => document.createElement('canvas').toDataURL('image/jpeg').split(',')[1],
+  );
+  const state = {
+    ready: [1, 2, 4, 5, 6, 8],
+    pending: [],
+    failed: [7, 3],
+    failureReasons: { 3: 'network', 7: 'unknown' },
+  };
+  await context.route('**/api/translation**', async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (request.method() === 'POST') {
+      posts.push(request.postDataJSON());
+      return route.fulfill({ status: 202, json: { status: 'pending' } });
+    }
+    if (url.pathname.endsWith('/layout')) return route.fulfill({ status: 404 });
+    if (url.pathname.endsWith('.jpg')) {
+      await release.promise;
+      return route.fulfill({ contentType: 'image/jpeg', body: Buffer.from(jpeg, 'base64') });
+    }
+    return route.fulfill({ json: url.searchParams.has('ids') ? { orbit: state } : state });
+  });
+  const list = page.locator('#downloadList');
+  try {
+    await openBook({ page, context, origin }, () => false);
+    await expect(list).toContainText('Скачано · 8 стр.');
+    await expect(list).toContainText('На устройстве RU 0/8 · На плате RU 6/8');
+    await expect(list).toContainText('Ошибка перевода на стр. 3, 7');
+    await expect(list).toContainText('Стр. 3 — Сбой связи с сервисом перевода');
+    await expect(list).not.toContainText('unknown');
+  } finally {
+    release.resolve();
+  }
+  await expect(list).toContainText('На устройстве RU 6/8 · На плате RU 6/8');
+  await list.getByRole('link', { name: 'Открыть стр. 3' }).click();
+  await expect(page).toHaveURL('/#read/orbit/3');
+  await expect(page.locator('#pageImage')).toHaveAccessibleName('Орбита · Страница 3');
+  const retry = page.getByRole('button', { name: 'Повторить перевод' });
+  await expect(retry).toBeVisible();
+  expect(posts).toEqual([]);
+  page.once('dialog', (dialog) => dialog.dismiss());
+  await retry.click();
+  expect(posts).toEqual([]);
+  page.once('dialog', (dialog) => dialog.accept());
+  await retry.click();
+  await expect.poll(() => posts).toEqual([{ id: 'orbit', page: 3, retry: true }]);
+  await expect(page.locator('#translatePage')).toHaveAccessibleName('Перевод готовится');
+});
+
 test('Остановка и возобновление перевода книги без удаления оригиналов', async ({
   page,
   context,

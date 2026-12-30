@@ -1,3 +1,4 @@
+const {exampleProfile} = require('./profile.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
@@ -42,17 +43,17 @@ test('пополнение добавляет издание и продолже
 });
 
 test('ручные арки и главы сохраняются, пополнение следует после последней позиции', () => {
-  const rows = ['transmetropolitan-01', 'thors', 'new-avengers-vol-1'].map(id => book(id));
-  assert.deepEqual(assignArcs([], rows), rows);
-  const [next] = assignArcs([], [book('extra', {id: 'the-invisibles-v3'})]);
-  assert.deepEqual(next.arc, {id: 'the-invisibles-v3', title: 'The Invisibles · Том 3', order: 13});
+  const rows = ['city-01', 'elara', 'orbit-vol-1'].map(id => book(id));
+  assert.deepEqual(assignArcs([], rows, exampleProfile()), rows);
+  const [next] = assignArcs([], [book('extra', {id: 'polar-v3'})], exampleProfile());
+  assert.deepEqual(next.arc, {id: 'polar-v3', title: 'Polar Trail · Том 3', order: 3});
 });
 
 test('неизвестные поля, несовместимые названия и занятые позиции отклоняются', () => {
   const original = book('original', {id: 'orbit', title: 'Орбита', order: 1, edition: 'UK'});
   for (const arc of [null, {}, {id: 'orbit', position: 2}, {id: 'orbit', title: 'Другая'},
     {id: 'orbit', order: 0}, {id: 'orbit', order: 1}, original.arc,
-    {id: 'transmetropolitan', order: 3}, {id: 'the-invisibles'}]) {
-    assert.throws(() => assignArcs([original], [book('next', arc)]));
+    {id: 'city', order: 3}, {id: 'polar'}]) {
+    assert.throws(() => assignArcs([original], [book('next', arc)], exampleProfile()));
   }
 });

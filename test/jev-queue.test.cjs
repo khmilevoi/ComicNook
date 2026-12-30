@@ -8,17 +8,18 @@ const target = (page,bookId='sample') => ({bookId,page,token:bookId+'/'+page,sha
 const ok = {ok:true,json:async () => ({panels,sha256:'b'.repeat(64),version:panelVersion})};
 const item = {bookId:'sample',first:1,last:3,done:3,panels:0};
 
-function fixture(pages,fetch,online=true,layout) {
+function fixture(pages,fetch,online=true,layout,ready) {
   const calls = [], saved = new Map(), events = {}, timers = [];
   let now = 0;
   const listen = (event,fn) => events[event] = fn;
-  const navigator = {onLine:online,connection:{addEventListener:listen}};
+  const navigator = {onLine:online,connection:{addEventListener:listen},
+    serviceWorker:ready && {controller:{}}};
   const document = {addEventListener:listen};
   function physical(id,page) {
     return pages.find(t => t.bookId===(id==='alias'?'sample':id) && t.page===page);
   }
   const store = {
-    validatePanels,panelVersion,subscribe(fn){events.commit = fn;fn();},
+    ready,validatePanels,panelVersion,subscribe(fn){events.commit = fn;fn();},
     panelTarget:physical,
     pagePanels:(id,n)=>saved.get(physical(id,n)?.token),
     missingPanels:()=>pages.filter(t=>!saved.has(t.token)),
@@ -41,13 +42,12 @@ function fixture(pages,fetch,online=true,layout) {
   const modules = layout ? ['reviewed-layout','editorial','jev'] : ['jev'];
   const queue = runInNewContext(modules.map(scriptSource).join('\n')+'\nlayoutQueue',{
     window,navigator,document,AbortSignal,TextDecoder,Date:{now:()=>now},
-    weaponXLayout:(_,page)=>page===4 ? {} : undefined,newXMenLayout(){},paxAmericanaLayout(){},
-    arkham:{id:'bundled',pages:[]},
-    createEditorialStore:()=>({get(){},prepare(){},invalidate(){}}),
-    editorialLayout:(book,page,hash)=>book.id==='sample' && hash==='c'.repeat(64) ?
+    createEditorialStore:()=>({get(){},known:()=>true,prepare(){},invalidate(){}}),
+    editorialLayout:(book,page,hash)=>book.id==='sample' && (page===4 || hash==='c'.repeat(64)) ?
       {editorial:book.id,page} : undefined
   });
-  queue.start([{id:'sample',local:true,pages:4},{id:'remote',local:false,pages:1}]);
+  queue.start([{id:'sample',local:true,pages:4},{id:'second',local:true,pages:1},
+    {id:'remote',local:false,pages:1}]);
   function next() {
     assert.equal(timers.length,1);
     const {fn,delay} = timers.shift();
@@ -75,6 +75,70 @@ test('предпросмотр и фоновый Jev дожидаются одн
   assert.equal(queue.reviewedPage(alias,1),undefined);
   await next();
   assert.equal(jev.length,1);
+});
+
+test('холодный старт без карты не запускает Jev, пустая карта после подключения разрешает его',async()=>{
+  const replies=[new Response(null,{status:503}),Response.json({version:1,id:'sample',count:4,pages:{}})];
+  const {queue,next,calls,events}=fixture([target(1)],()=>ok,true,()=>replies.shift());
+  const read=()=>queue.read('sample',1,new AbortController().signal);
+  await next();
+  assert.equal(await read(),undefined);
+  assert.equal(calls.length,0);
+  assert.equal(replies.length,1);
+  events.online();
+  assert.deepEqual(await read(),panels);
+  assert.equal(calls.length,1);
+  assert.equal(replies.length,0);
+});
+
+test('отказ карты одного тома не останавливает другой и не вызывает цикл повторов',async()=>{
+  const maps=[];
+  const {next,calls,timers,events}=fixture([target(1),target(2),target(1,'second')],()=>ok,true,path=>{
+    maps.push(path);
+    return path.includes('/second/') ? Response.json({version:1,id:'second',count:1,pages:{}}) :
+      new Response(null,{status:503});
+  });
+  await next();
+  await next();
+  await next();
+  events.commit();
+  await next();
+  assert.equal(timers.length,0);
+  assert.deepEqual(maps,['/api/translation/sample/layout','/api/translation/second/layout']);
+  assert.deepEqual(calls.map(c=>c.body),[{id:'second',page:1}]);
+});
+
+test('до чтения IndexedDB карта не принимается без проверки SHA физической страницы',async()=>{
+  const ready=Promise.withResolvers(), pages=[];
+  const book={id:'sample',local:true,pages:4};
+  const {queue}=fixture(pages,()=>ok,true,()=>Response.json({
+    version:1,id:book.id,count:book.pages,pages:{1:['b'.repeat(64),[],[]]}
+  }),ready.promise);
+  const loading=queue.prepare(book,1);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(queue.reviewedPage(book,1),undefined);
+  const physical={...target(1),sha256:'c'.repeat(64)};
+  pages.push(physical);
+  ready.resolve();
+  await loading;
+  assert.equal(queue.reviewedPage(book,1),undefined);
+  physical.sha256='b'.repeat(64);
+  assert.equal(queue.reviewedPage(book,1).panels.length,0);
+});
+
+test('готовая книга без пропусков в машинных кадрах загружает разметку один раз даже в экономном режиме',async()=>{
+  const calls=[];
+  const {queue,navigator,events}=fixture([],()=>ok,true,path=>{
+    calls.push(path);
+    return Response.json({version:1,id:'sample',count:4,pages:{1:['b'.repeat(64),[],[]]}});
+  });
+  navigator.connection.saveData=true;
+  const state={items:[item]};
+  events.commit(state);
+  events.commit(state);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(queue.reviewedPage({id:'sample',pages:4},1).panels.length,0);
+  assert.deepEqual(calls,['/api/translation/sample/layout']);
 });
 
 test('резервный ответ Jev с ручными кадрами не записывается в машинный кэш',async () => {

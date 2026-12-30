@@ -1,9 +1,8 @@
-const {scriptSource} = require('../tools/script-source.cjs');
+const {librarySource} = require('./profile.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {runInNewContext} = require('node:vm');
-const source = ['issues','order','book-arcs','arcs','active-arcs'].map(name =>
-  scriptSource(name)).join('\n;\n');
+const source = librarySource(['book-arcs','arcs','active-arcs']);
 
 function library(data = new Map(), read = new Set()) {
   const events = [];
@@ -12,7 +11,7 @@ function library(data = new Map(), read = new Set()) {
   window.smartIsRead = issue => read.has(issue.id);
   const copy = {book:{id:'shared-volume'},page:17,last:40};
   const defaults = runInNewContext(source + `
-    const defaults = readingOrder(SERIES);
+    const defaults = profile.defaults;
     const state = {books:[...defaults].reverse()};
     const libraryIssues = () => defaults;
     defaults;
@@ -23,10 +22,10 @@ function library(data = new Map(), read = new Set()) {
 
 test('parallel and overlapping arcs keep separate positions across reloads and edition changes',() => {
   const {api,defaults,data} = library();
-  api.start('doom:opening','all');
+  api.start('guide:journey','all');
   api.start('local:incursions','smart');
   api.start('local:world','smart');
-  api.record('doom:opening',defaults[1],3,false);
+  api.record('guide:journey',defaults[1],3,false);
   api.record('local:incursions',defaults[1],8,false);
   api.record('local:world',defaults[1],5,false); // Unrelated issue
   const {api:restored,events,copy} = library(data);
@@ -50,7 +49,7 @@ test('parallel and overlapping arcs keep separate positions across reloads and e
 
 test('rewinding from the last page restores the earlier position after reload',() => {
   const {api,defaults,data,read} = library();
-  const key = 'doom:opening';
+  const key = 'guide:journey';
   api.start(key,'all');
   read.add(defaults[0].id);
   api.record(key,defaults[0],24,true);
@@ -64,7 +63,7 @@ test('rewinding from the last page restores the earlier position after reload',(
 test('completion offers the next unread sibling or continues above the last child',() => {
   const {api,read} = library();
   api.start('local:incursions','smart');
-  api.start('local:opening','smart');
+  api.start('local:journey','smart');
   const [first,parent] = api.queues();
   read.add(first.books[0].id);
   assert.equal(api.queues()[0].cursor,1);
@@ -79,11 +78,11 @@ test('completion offers the next unread sibling or continues above the last chil
 
 test('empty or invalid selections are ignored and missed issues are still reachable',() => {
   const {api,read,defaults} = library();
-  api.start('doom:missing','smart');
-  api.start('doom:opening','bad');
+  api.start('guide:missing','smart');
+  api.start('guide:journey','bad');
   assert.equal(api.queues().length,0);
-  api.start('doom:root','all');
-  api.record('doom:root',defaults.at(-1),1,true);
+  api.start('guide:root','all');
+  api.record('guide:root',defaults.at(-1),1,true);
   read.add(defaults.at(-1).id);
   assert.equal(api.queues()[0].cursor,0);
   defaults.forEach(issue => read.add(issue.id));

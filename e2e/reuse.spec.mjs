@@ -207,12 +207,13 @@ test('Пересечение выпусков без подходящих стр
   context,
   origin,
 }) => {
-  // Первый выпуск New Avengers в сборнике начинается на странице 74.
-  const source = { id: 'hickman-avengers-1', title: 'Сборник', pages: 74 };
-  const target = { id: 'new-avengers-vol-1', title: 'Мстители', pages: 27 };
+  // Первый выпуск Orbit в сборнике начинается на странице 74.
+  const source = { id: 'mixed-1', title: 'Сборник', pages: 74 };
+  const target = { id: 'orbit-vol-1', title: 'Мстители', pages: 27 };
   const { seed, open, completed } = await prepare({ page, context, origin }, target, source);
   await seed(source, 74, 74);
   const sheet = await open();
+  await expect(page.locator('#downloadList small')).toContainText('Orbit и Polaris · Том 1 · Скачано');
   await expect(sheet.locator('#planVisual')).toBeHidden();
   await expect(sheet.locator('dl > div:visible')).toHaveCount(1);
   await expect(sheet.locator('#planNeeded dd')).toHaveText('27 стр.');

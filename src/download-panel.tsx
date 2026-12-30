@@ -10,6 +10,7 @@ interface Row {
   max: number;
   value: number | null;
   href?: string;
+  failedPage?: { href: string; page: number };
   pause?: boolean;
   translationPaused?: boolean;
   translationDisabled?: boolean;
@@ -76,6 +77,11 @@ function RowContent({ row, actions }: { row: Row; actions: Actions }) {
             {row.pause ? 'Приостановить' : 'Продолжить'}
           </button>
         ) : null}
+        {row.failedPage && (
+          <a href={row.failedPage.href} onClick={actions.read}>
+            Открыть стр. {row.failedPage.page}
+          </a>
+        )}
         {row.erase && (
           <button class="erase" disabled={row.erasing} onClick={() => actions.erase(row.id)}>
             <svg class="i" aria-hidden="true">

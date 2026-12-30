@@ -9,8 +9,9 @@
   const noSpace = 'Недостаточно места. Удали ненужные загрузки и продолжи.';
   const unavailable = 'Для загрузок нужен HTTPS и браузер с поддержкой офлайн-режима.';
   const bookID = /^[a-z0-9][a-z0-9-]{0,80}$/;
-  // У короткой истории King Mob титульный рисунок на второй странице.
-  const coverURL = id => 'library/'+id+(id === 'the-invisibles-king-mob' ? '/2.jpg?cover' : '/cover.jpg');
+  const coverPages = /* COVER_PAGES */{};
+  const coverURL = (id,pages = coverPages) => 'library/'+id+
+    (Number.isSafeInteger(pages[id]) ? '/'+pages[id]+'.jpg?cover' : '/cover.jpg');
   const pageKey = (bookId,n) => bookId + '/' + n;
   const ruKey = (bookId,n) => 'ru:' + pageKey(bookId,n);
   const panelVersion = 'jev-1.16.0:layout-2';
@@ -310,7 +311,7 @@
   }
 
   function create({start,load = loadPage,decode = decodePage,estimate,cover,exclusive,announce,supported = true,maxBytes = limit,
-    peers = (key,visual) => root.PanelMatches?.peers(key,visual),canReuse}) {
+    coverIndex = coverPages,peers = (key,visual) => root.PanelMatches?.peers(key,visual),canReuse}) {
     const listeners = new Set();
     const failures = new Map();
     let state = initial(), transaction, active, error = '', free = Infinity;
@@ -564,7 +565,13 @@
       if (!await ready || !has(bookId,n) || signal?.aborted) return;
       const previous = translationRevision(bookId,n);
       if (translated(bookId,n) && (!revision || previous===revision)) return;
-      const blob = await decode(response,n,revision,signal);
+      let blob;
+      try { blob = await decode(response,n,revision,signal); }
+      catch (error) {
+        // Ошибка содержимого одного JPEG не должна прерывать запись остальных переводов.
+        if (error instanceof DownloadError && !(error instanceof NetworkError)) error.code = 'PAGE';
+        throw error;
+      }
       if (signal?.aborted) return;
       const boxes = readDialogues(response);
       await space();
@@ -905,7 +912,7 @@
         throw new Error(message(err,'Не удалось удалить загрузку.'));
       }
     }
-    return {ready,snapshot,subscribe,download,cancel,pauseRetry,remove,has,refresh,plan,pinArc,coverURL,prefetch,
+    return {ready,snapshot,subscribe,download,cancel,pauseRetry,remove,has,refresh,plan,pinArc,coverURL:id => coverURL(id,coverIndex),prefetch,
       translated,translationRevision,translationDialogues,readDialogues,storeTranslation,
       validateDialogues,pageDialogues,storePageDialogues,
       panelVersion,validatePanels,panelTarget,pagePanels,missingPanels,storePagePanels,

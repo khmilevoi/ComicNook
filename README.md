@@ -25,14 +25,12 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-Open the local URL printed by Vite. You can explore the reading list immediately. Comic pages come from your own library. The build and automated tests work without a collection.
+Откройте локальный адрес, который напечатал Vite. Для сборки и проверок не нужна
+личная коллекция. Книги появляются после подключения вашей библиотеки.
 
-| Shelf                        | What you can do                                                                                                                                                                |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **На плате** · Local library | Browse volumes and individual issues, search by issue number such as `#34.2`, or open a volume's table of contents.                                                            |
-| **Думсдей** · Doomsday       | Follow a curated reading order across series. Open a matching local edition or follow a link to the official Marvel reader, which requires internet access and a subscription. |
-
-The reading order draws on [VerseDB](https://versedb.com/blog/avengers-doomsday-reading-guide) and [Comic Book Treasury](https://www.comicbooktreasury.com/jonathan-hickmans-avengers-reading-order/). Choose **По аркам** to explore branches or **Все подряд → По порядку** for a continuous list.
+В разделе **На плате** можно искать выпуски по номеру, открывать оглавление
+и скачивать книги. Для подборок, глав и порядка чтения подключите
+[профиль библиотеки](tools/PROFILE.md). Пример ниже работает без профиля.
 
 ## Try offline reading
 
@@ -49,7 +47,10 @@ The service worker needs a nonempty `/library/index.json`. In a fresh checkout, 
 4. Run `pnpm build`. Copy the entire `.panel-stage/library/` directory to `public/library/` so that `public/library/index.json` exists.
 5. Start `pnpm preview` and open its local URL. On **На плате**, open the book's **…** menu and choose **Скачать книгу**. Wait for **Скачано** in **Загрузки**. Take the browser offline and open **Загрузки → Читать**.
 
-For a longer book, add consecutive JPEGs starting at `1.jpg` and update `pages`. Give each new edition a distinct ID so cached pages stay associated with the right book. Chapter boundaries in [editions.js](src/editions.js) and [extra-chapters.js](src/extra-chapters.js) depend on the exact edition.
+Для многостраничной книги пронумеруйте JPEG начиная с `1.jpg` и обновите `pages`.
+У каждого издания должен быть свой идентификатор. Так офлайн-копии, границы глав
+и разметка останутся привязаны к нужной версии оригинала.
+Подготовку PDF и архивов описывает [руководство по импорту](tools/IMPORT.md).
 
 ### Take an arc with you
 

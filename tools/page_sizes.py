@@ -1,8 +1,9 @@
-"""Refresh src/page-sizes.json from the Pi's JPEG metadata, or pass --check to verify only."""
+"""Refresh page-sizes.json in the local library profile, or pass --check to verify only."""
 import argparse
 import hashlib
 import inspect
 import json
+import library_profile
 from pathlib import Path
 import subprocess
 from tempfile import NamedTemporaryFile
@@ -46,6 +47,8 @@ def main():
     parser.add_argument('--check', action='store_true', help='fail on differences without writing')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
+    profile = library_profile.directory(root / '.panel-stage')
+    library_profile.read(root / '.panel-stage')
     index = root / '.panel-stage/library/index.json'
     raw = index.read_bytes()
     catalog = hashlib.sha256(raw).hexdigest()
@@ -57,13 +60,13 @@ def main():
     sizes = json.loads(subprocess.check_output(ssh, input=program.encode(), timeout=120))
     if index.read_bytes() != raw:
         raise ValueError('Local catalog changed during scan')
-    output = root / 'src/page-sizes.json'
+    output = profile / 'page-sizes.json'
     if output.is_symlink() or output.parent.resolve() != output.parent:
         raise ValueError('Unexpected output path')
     data = json.dumps(dict(catalog=catalog, sizes=sizes), separators=(',', ':')) + '\n'
     if not output.exists() or output.read_text(encoding='utf-8') != data:
         if args.check:
-            raise SystemExit('src/page-sizes.json is stale. Run python -B tools/page_sizes.py')
+            raise SystemExit('page-sizes.json is stale. Run python -B tools/page_sizes.py')
         with NamedTemporaryFile(dir=output.parent, delete=False) as tmp:
             tmp.write(data.encode())
         Path(tmp.name).replace(output)

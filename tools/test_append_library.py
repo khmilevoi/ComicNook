@@ -45,7 +45,8 @@ class IncrementalRelease(unittest.TestCase):
             for name in ("cover.jpg", "1.jpg"):
                 (folder / name).write_bytes(bytes([255, 216, 255, 217]))
             (stage / f"index.before.{previous}.json").write_bytes(original)
-            with (patch.object(app, "STAGE", stage), patch.object(app, "CATALOG", catalog),
+            with (patch.object(app.library_profile, "read", return_value={}),
+                  patch.object(app, "STAGE", stage), patch.object(app, "CATALOG", catalog),
                   patch.object(app.publisher, "STAGE", stage), patch.object(app, "remote") as send):
                 catalog.write_text(json.dumps([old, new]))
                 app.release(previous)

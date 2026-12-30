@@ -7,27 +7,27 @@ test.use({
 
 // Порядок в каталоге специально отличается от порядка чтения.
 const books = [
-  { id: 'new-avengers-vol-1', title: 'Мстители', pages: 303 },
-  { id: 'transmetropolitan-02', title: 'Transmetropolitan · Том 2', pages: 3 },
-  { id: 'transmetropolitan-01', title: 'Transmetropolitan · Том 1', pages: 3 },
-  { id: 'the-invisibles-v3-001', title: 'The Invisibles #001', pages: 3 },
-  { id: 'the-invisibles-v3-012', title: 'The Invisibles #012', pages: 3 },
-  { id: 'the-invisibles-v1-001', title: 'The Invisibles · Том 1 · #001', pages: 3 },
-  { id: 'the-invisibles-v2-001', title: 'The Invisibles · Том 2 · #001', pages: 3 },
-  { id: 'the-invisibles-deluxe-1', title: 'The Invisibles · Deluxe 1', pages: 3 },
-  { id: 'the-invisibles-king-mob', title: 'King Mob in Hexy', pages: 6 },
-  { id: 'kingdom-come-30', title: 'Kingdom Come · 30th Anniversary Deluxe Edition', pages: 3 },
-  { id: 'pax-americana-directors-cut', title: 'Pax Americana', pages: 3 },
-  { id: 'x-men-days-of-future-past', title: 'X-Men · Days of Future Past', pages: 3 },
-  { id: 'x-men-god-loves-man-kills', title: 'X-Men · God Loves, Man Kills', pages: 3 },
-  { id: 'new-x-men-epic-1', title: 'New X-Men', pages: 3 },
-  { id: 'wolverine-weapon-x-gallery', title: 'Wolverine · Weapon X', pages: 3 },
-  { id: 'official-guide', title: 'Secret Wars · Official Guide', pages: 3 },
-  { id: 'the-invisibles-v2-preview', title: 'Том 2 · Preview', pages: 3 },
-  { id: 'the-invisibles-v1-005', title: 'Том 1 · #005', pages: 3 },
-  { id: 'the-invisibles-v1-004', title: 'Том 1 · #004', pages: 3 },
-  { id: 'the-invisibles-v1-preview', title: 'Том 1 · Preview', pages: 3 },
-  { id: 'the-invisibles-deluxe-2', title: 'The Invisibles · Deluxe 2', pages: 3 },
+  { id: 'orbit-vol-1', title: 'Мстители', pages: 303 },
+  { id: 'city-02', title: 'Transmetropolitan · Том 2', pages: 3 },
+  { id: 'city-01', title: 'Transmetropolitan · Том 1', pages: 3 },
+  { id: 'polar-v3-001', title: 'Polar Trail #001', pages: 3 },
+  { id: 'polar-v3-012', title: 'Polar Trail #012', pages: 3 },
+  { id: 'polar-v1-001', title: 'Polar Trail · Том 1 · #001', pages: 3 },
+  { id: 'polar-v2-001', title: 'Polar Trail · Том 2 · #001', pages: 3 },
+  { id: 'polar-deluxe-1', title: 'Polar Trail · Deluxe 1', pages: 3 },
+  { id: 'polar-detour', title: 'Вне маршрута', pages: 6 },
+  { id: 'long-title', title: 'North Winds · 30th Anniversary Deluxe Edition', pages: 3 },
+  { id: 'opening', title: 'Вступление', pages: 3 },
+  { id: 'winter', title: 'Зима', pages: 3 },
+  { id: 'summer', title: 'Лето', pages: 3 },
+  { id: 'spring', title: 'Весна', pages: 3 },
+  { id: 'autumn', title: 'Осень', pages: 3 },
+  { id: 'manual', title: 'Приложение · Официальный путеводитель', pages: 3 },
+  { id: 'polar-v2-preview', title: 'Том 2 · Preview', pages: 3 },
+  { id: 'polar-v1-005', title: 'Том 1 · #005', pages: 3 },
+  { id: 'polar-v1-004', title: 'Том 1 · #004', pages: 3 },
+  { id: 'polar-v1-preview', title: 'Том 1 · Preview', pages: 3 },
+  { id: 'polar-deluxe-2', title: 'Polar Trail · Deluxe 2', pages: 3 },
 ];
 
 test.beforeEach(async ({ page, context, origin }, testInfo) => {
@@ -82,12 +82,12 @@ test('Поиск по части названия вложенной арки и
   const shelf = page.locator('#shelf');
   await query.fill('путь к секр');
   await expect(shelf.locator('h3')).toHaveText(['Думсдей']);
-  await query.fill('12  Visib');
-  await expect(shelf.locator('h3')).toHaveText(['The Invisibles']);
-  await button(shelf, 'The Invisibles').click();
+  await query.fill('12  Trail');
+  await expect(shelf.locator('h3')).toHaveText(['Polar Trail']);
+  await button(shelf, 'Polar Trail').click();
   if (!(await query.isVisible())) await page.locator('#find').click();
   await query.fill('12');
-  await expect(shelf.locator('h3')).toHaveText(['The Invisibles #012']);
+  await expect(shelf.locator('h3')).toHaveText(['Polar Trail #012']);
 });
 
 test('Выбор издания в импортированной арке', {
@@ -137,13 +137,13 @@ test('Каталог арок, список и сетка, переходы по
   const shelf = page.locator('#shelf');
   const nav = page.locator('#arcView');
   const doom = button(shelf, 'Думсдей');
-  const title = books.find((book) => book.id === 'kingdom-come-30').title;
+  const title = books.find((book) => book.id === 'long-title').title;
   const kingdom = button(shelf, title);
   const heading = kingdom.locator('h3');
-  const invisibles = button(shelf, 'The Invisibles');
+  const polar = button(shelf, 'Polar Trail');
   await expect(doom).toBeVisible();
   await expect(button(shelf, 'Transmetropolitan')).toBeVisible();
-  await expect(invisibles).toBeVisible();
+  await expect(polar).toBeVisible();
   await expect(shelf).toHaveClass(/\blist\b/);
   await preview(page, testInfo, 'arcs-list');
   await expect(heading).toHaveText(title);
@@ -161,7 +161,7 @@ test('Каталог арок, список и сетка, переходы по
   await expect(heading).toHaveCSS('overflow', 'hidden');
   await expect(heading).toHaveCSS('text-overflow', 'ellipsis');
   expect(await heading.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
-  await expect(invisibles.locator('.arcFormat')).toBeVisible();
+  await expect(polar.locator('.arcFormat')).toBeVisible();
   // Дробная ширина колонок влияет на высоту обложек с пропорцией 2:3.
   // Сравниваем строку сетки и точные отступы под каждой обложкой.
   const layout = (card) => card.evaluate((element) => {
@@ -173,7 +173,7 @@ test('Каталог арок, список и сетка, переходы по
       progress: bounds('.arcProgress progress').top - cover.bottom,
     };
   });
-  expect(await layout(kingdom)).toEqual(await layout(invisibles));
+  expect(await layout(kingdom)).toEqual(await layout(polar));
   await preview(page, testInfo, 'arcs-grid-long-title');
   await page.getByLabel('Сортировка').selectOption('default');
   await doom.click();
@@ -186,11 +186,11 @@ test('Каталог арок, список и сетка, переходы по
   await button(nav, 'Назад').click();
   await expect(nav.getByRole('heading', { name: 'Думсдей' })).toBeVisible();
   await button(nav, 'Все арки').click();
-  await button(shelf, 'The Invisibles').click();
+  await button(shelf, 'Polar Trail').click();
   await expect(shelf.locator('.arcCard')).toHaveCount(3);
   await expect(button(nav, 'Отдельные выпуски')).toHaveAttribute('aria-pressed', 'true');
-  await preview(page, testInfo, 'arcs-invisibles');
-  await button(shelf, 'The Invisibles · Том 3').click();
+  await preview(page, testInfo, 'arcs-polar');
+  await button(shelf, 'Polar Trail · Том 3').click();
   await expect(shelf.locator('h3')).toHaveText([books[4].title, books[3].title]);
   await button(nav, 'Все арки').click();
   await button(page, 'Список').click();
@@ -198,44 +198,44 @@ test('Каталог арок, список и сетка, переходы по
   await expect(doom).toBeVisible();
 });
 
-test('Одна арка The Invisibles с выбором издания и общим продолжением', async ({ page }, testInfo) => {
+test('Одна арка Polar Trail с выбором издания и общим продолжением', async ({ page }, testInfo) => {
   const nav = page.locator('#arcView');
   const shelf = page.locator('#shelf');
   const editions = nav.getByRole('group', { name: 'Издание' });
   const separate = button(editions, 'Отдельные выпуски');
   const deluxe = button(editions, 'Deluxe Edition');
-  await expect(shelf.locator('.arcCard').filter({ hasText: 'The Invisibles' })).toHaveCount(1);
-  await button(shelf, 'The Invisibles').click();
+  await expect(shelf.locator('.arcCard').filter({ hasText: 'Polar Trail' })).toHaveCount(1);
+  await button(shelf, 'Polar Trail').click();
   await expect(separate).toHaveAttribute('aria-pressed', 'true');
-  await button(shelf, 'The Invisibles · Том 1').click();
+  await button(shelf, 'Polar Trail · Том 1').click();
   await expect(shelf.locator('h3')).toHaveText([
-    'Том 1 · Preview', 'The Invisibles · Том 1 · #001', 'Том 1 · #004', 'King Mob in Hexy', 'Том 1 · #005',
+    'Том 1 · Preview', 'Polar Trail · Том 1 · #001', 'Том 1 · #004', 'Вне маршрута', 'Том 1 · #005',
   ]);
   await button(nav, 'Назад').click();
   await deluxe.click();
   await expect(deluxe).toHaveAttribute('aria-pressed', 'true');
   await expect(separate).toHaveAttribute('aria-pressed', 'false');
   await expect(shelf.locator('.arcCard')).toHaveCount(3);
-  await preview(page, testInfo, 'invisibles-deluxe');
+  await preview(page, testInfo, 'polar-deluxe');
   await button(nav, 'Все арки').click();
-  await button(shelf, 'The Invisibles').click();
+  await button(shelf, 'Polar Trail').click();
   await expect(deluxe).toHaveAttribute('aria-pressed', 'true');
   await button(nav, 'Все подряд').click();
   await expect(shelf.locator('h3')).toHaveText([
-    'Том 1 · Preview', 'The Invisibles · Deluxe 1', 'The Invisibles · Deluxe 2',
-    'Том 2 · Preview', 'The Invisibles · Том 2 · #001', 'The Invisibles #012', 'The Invisibles #001',
+    'Том 1 · Preview', 'Polar Trail · Deluxe 1', 'Polar Trail · Deluxe 2',
+    'Том 2 · Preview', 'Polar Trail · Том 2 · #001', 'Polar Trail #012', 'Polar Trail #001',
   ]);
   expect(await page.evaluate(() => window.PanelArcs.queues().length)).toBe(0);
   await button(nav, 'Начать арку').click();
-  const dialog = page.getByRole('dialog', { name: 'The Invisibles · Deluxe Edition' });
+  const dialog = page.getByRole('dialog', { name: 'Polar Trail · Deluxe Edition' });
   await dialog.getByRole('button', { name: /По пять/ }).click();
-  await expect(page).toHaveURL('/#read/the-invisibles-v1-preview/1');
+  await expect(page).toHaveURL('/#read/polar-v1-preview/1');
   await expect.poll(() => page.evaluate(() =>
     window.PanelOffline.snapshot().items.filter((item) => item.status === 'ready')
       .map((item) => item.bookId).sort(),
   )).toEqual([
-    'the-invisibles-deluxe-1', 'the-invisibles-deluxe-2', 'the-invisibles-v1-preview',
-    'the-invisibles-v2-001', 'the-invisibles-v2-preview',
+    'polar-deluxe-1', 'polar-deluxe-2', 'polar-v1-preview',
+    'polar-v2-001', 'polar-v2-preview',
   ]);
 });
 
@@ -265,7 +265,7 @@ test('Старт самостоятельной арки открывает пе
   await button(page.locator('#arcView'), 'Начать арку').click();
   const dialog = page.getByRole('dialog', { name: 'Transmetropolitan' });
   await dialog.getByRole('button', { name: /По пять/ }).click();
-  await expect(page).toHaveURL('/#read/transmetropolitan-01/1');
+  await expect(page).toHaveURL('/#read/city-01/1');
   await expect(page.locator('#pageImage')).toHaveJSProperty('naturalWidth', 320);
   await expect.poll(() => page.evaluate(() =>
     window.PanelOffline.snapshot().items.map(({ bookId, status }) => [bookId, status]).sort(),
@@ -282,7 +282,7 @@ test('Старт самостоятельной арки открывает пе
 test('Арка из одного выпуска показывает прочитанные страницы и открывает закладку', async ({
   page,
 }) => {
-  const title = 'Wolverine · Weapon X';
+  const title = 'Осень';
   const card = button(page.locator('#shelf'), title);
   const nav = page.locator('#arcView');
   const image = page.locator('#pageImage');
@@ -290,10 +290,10 @@ test('Арка из одного выпуска показывает прочи�
   await button(nav, 'Начать арку').click();
   const dialog = page.getByRole('dialog', { name: title });
   await dialog.getByRole('button', { name: /По пять/ }).click();
-  await expect(page).toHaveURL('/#read/wolverine-weapon-x-gallery/1');
+  await expect(page).toHaveURL('/#read/autumn/1');
   await expect(image).toHaveJSProperty('naturalWidth', 320);
   await button(page, 'Вперёд на страницу').click();
-  await expect(page).toHaveURL('/#read/wolverine-weapon-x-gallery/2');
+  await expect(page).toHaveURL('/#read/autumn/2');
   await expect(image).toHaveJSProperty('naturalWidth', 320);
   await button(page, 'В библиотеку').click();
 
@@ -307,7 +307,7 @@ test('Арка из одного выпуска показывает прочи�
   await expect(active.locator('progress')).toHaveJSProperty('max', 3);
   await expect(active.locator('progress')).toHaveJSProperty('value', 2);
   await active.click();
-  await expect(page).toHaveURL('/#read/wolverine-weapon-x-gallery/2');
+  await expect(page).toHaveURL('/#read/autumn/2');
   await expect(image).toHaveJSProperty('naturalWidth', 320);
   await expect(image).toHaveAttribute('alt', title + ' · Страница 2');
 });

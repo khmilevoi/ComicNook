@@ -1,3 +1,4 @@
+import { exampleProfile } from '../test/profile.cjs';
 import { test as base, expect } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -37,7 +38,25 @@ async function serve() {
   ]) {
     files.set('/' + file, [type, await readFile(new URL('../public/' + file, import.meta.url))]);
   }
+  // Three visible titles and the total are part of the accepted dialog screenshots.
+  const profile = exampleProfile();
+  profile.guide.title = 'Думсдей';
+  profile.guide.tree[0].title = 'Путь к Бесконечности';
+  profile.guide.tree[0].children[0].title = 'Столкновение миров';
+  profile.curatedArcs[0].title = 'Transmetropolitan';
+  for (let i = profile.defaults.length; i < 103; i++) {
+    profile.defaults.push({ id: String(900000 + i), title: 'Пробный выпуск #' + i, chapter: 'Other' });
+  }
+  const [type, bytes] = files.get('/index.html');
+  const marker = 'id="libraryProfile">{}</script>';
+  if (!bytes.includes(marker)) throw Error('Run pnpm build without a private library profile');
+  files.set('/index.html', [type, bytes.toString().replace(marker, () =>
+    'id="libraryProfile">' + JSON.stringify(profile) + '</script>')]);
   files.set('/', files.get('/index.html'));
+  for (const book of books) {
+    files.set('/api/translation/' + book.id + '/layout', ['application/json',
+      JSON.stringify({ version: 1, id: book.id, count: book.pages, pages: {} })]);
+  }
   files.set('/library/index.json', ['application/json', JSON.stringify(books)]);
   files.set('/api/progress', ['application/json', '[]']);
   const server = createServer((req, res) => {

@@ -46,6 +46,21 @@ test('labels distinguish a finished book from partial downloads and manual error
   );
 });
 
+test('При ошибке отдельно показаны переводы на устройстве и готовые на плате', () => {
+  const book = { ...item, smart: true, status: 'ready', done: 198, total: 198 };
+  const error = 'Ошибка перевода на стр. 42, 192';
+  for (const ru of [0, 27, 196]) {
+    assert.equal(
+      statusLine({ ...book, ru }, error, 196),
+      'Авто · Скачано · 198 стр. · 1,5 КиБ · На устройстве RU ' +
+        ru +
+        '/198 · На плате RU 196/198 · ' +
+        error,
+    );
+  }
+  assert.equal(statusLine(book), 'Авто · Скачано · 198 стр. · 1,5 КиБ');
+});
+
 test('background network meter handles a known zero value and an unknown total differently', () => {
   const network = { phase: 'network', downloaded: 0, total: 2048 };
   assert.deepEqual(backgroundProgress(item, network), {

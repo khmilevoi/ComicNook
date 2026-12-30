@@ -431,10 +431,10 @@ test('worker installs only shell assets, refreshes the index and keeps API/third
     };
   }
   let online = true, count = 5;
-  const {coverURL} = create({supported:false});
-  const story = 'the-invisibles-king-mob';
+  const {coverURL} = create({supported:false,coverIndex:{sample:2}});
+  const story = 'sample';
   const art = coverURL(story);
-  assert.equal(art,'library/the-invisibles-king-mob/2.jpg?cover');
+  assert.equal(art,'library/sample/2.jpg?cover');
   assert.equal(coverURL('volume'),'library/volume/cover.jpg');
   const network = async request => {
     const url = key(request);
@@ -451,6 +451,7 @@ test('worker installs only shell assets, refreshes the index and keeps API/third
     return new Response('Panel',{headers:{'Content-Type':'text/html'}});
   };
   const code = readFileSync(join(__dirname,'..','src','sw.js'),'utf8')
+    .replace('/* COVER_PAGES */{}','{"sample":2}')
     .replace('/* PANEL_ASSETS */[]','["manifest.webmanifest","icon.png"]');
   const context = {
     self:{registration:{scope:base},addEventListener:(name,fn) => { handlers[name]=fn; },skipWaiting:async()=>{}},

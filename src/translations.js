@@ -3,12 +3,50 @@
 (function(root) {
   'use strict';
   const endpoint = '/api/translation';
+  const causes = new Map([
+    ['auth','Ошибка авторизации DeepL'], ['quota','Лимит DeepL исчерпан'],
+    ['unavailable','Сервис перевода недоступен'], ['invalid','Не удалось прочитать оригинал'],
+    ['too_large','Превышен допустимый размер'], ['interrupted','Обработка прервана'],
+    ['missing','Нет готового файла'], ['no_text','Не удалось распознать текст'],
+    ['processing','Ошибка обработки страницы'], ['network','Сбой связи с сервисом перевода'],
+    ['rate_limit','Слишком много запросов'], ['temporary','Временный отказ сервиса перевода'],
+    ['bad_response','Некорректный ответ сервиса перевода']
+  ]);
+  const numbers = pages => pages.slice(0,3).join(', ')+(pages.length>3 ? ' и ещё '+(pages.length-3) : '');
   const prefetch = typeof module !== 'undefined' ? require('./offline.js').prefetch : root.PanelOffline.prefetch;
   const path = (id,n) => endpoint+'/'+id+'/'+n+'.jpg';
   const post = data => ({method:'POST',headers:{'X-Panel':'1','Content-Type':'application/json'},
     body:JSON.stringify(data)});
   function create(store,env) {
     const messages = new Map();
+    // Оригиналы могут сохраниться после опроса. При показе учитываем текущий состав IndexedDB.
+    function details(id) {
+      const report = messages.get(id);
+      if (!report) return {};
+      const {bookId,ready,failed=[],failureReasons,skipped=[],pending,warning} = report;
+      const missing = n => store.has(bookId,n) && !store.translated(bookId,n);
+      const errors = failed.filter(missing);
+      const files = skipped.filter(missing);
+      const parts = pending ? ['Готовим перевод'] : [];
+      if (errors.length) {
+        parts.push('Ошибка перевода на стр. '+numbers(errors));
+        for (const n of errors.slice(0,3)) {
+          const reason = causes.get(failureReasons?.[n]);
+          if (reason) parts.push('Стр. '+n+' — '+reason);
+        }
+      }
+      if (files.length) parts.push('Не удалось скачать перевод стр. '+numbers(files));
+      if (warning) parts.push(warning);
+      const page = errors[0] ?? files[0];
+      return {text:parts.join(' · '),...(page && {page,ready})};
+    }
+    function message(id,report) {
+      const previous = details(id);
+      messages.set(id,report);
+      const next = details(id);
+      if (previous.text!==next.text || previous.page!==next.page || previous.ready!==next.ready)
+        env.dispatchEvent(new Event('panel:translation-status'));
+    }
     const controls = new Map();
     let controlVersion = 0;
     const confirmResume = title => env.confirm('Возобновить перевод всей книги «'+title+'» на плате для всех устройств? Это может израсходовать символы DeepL.');
@@ -59,6 +97,8 @@
     // The current rolling window can also catch up on reconnect. Never
     // submit from a stored smart flag alone or retry an ambiguous charge.
     const submitting = new Set();
+    let smartLayout;
+    function setSmartLayout(load) { smartLayout = load; }
     async function smart(item,signal,selected,knownStatus) {
       if (submitting.has(item.id)) return;
       submitting.add(item.id);
@@ -78,10 +118,12 @@
       if (knownStatus.paused) return;
       const {ready,pending,failed} = knownStatus;
       if (![ready,pending,failed].every(Array.isArray)) return;
+      const reviewed = smartLayout && await smartLayout(bookId);
+      if (smartLayout && !reviewed) return;
       const known = new Set([...ready,...pending,...failed]);
       const pages = [];
       for (let n=first;n<=last;n++) {
-        if (!known.has(n) && !store.translated(bookId,n)) pages.push(n);
+        if (!known.has(n) && !store.translated(bookId,n) && !reviewed?.(n)) pages.push(n);
       }
       if (!pages.length || signal?.aborted || unavailable() || env.document?.hidden || !selected()) return;
       const live = store.snapshot().items.find(i => i.id===id);
@@ -168,7 +210,7 @@
     // A live hidden tab may finish this confirmed batch of read-only requests.
     // Polling and automatic submissions still require a visible tab.
     const deferImages = () => unavailable() || store.snapshot().active;
-    async function saveReady(id,owned,revision,needed,version) {
+    async function saveReady(id,owned,revision,needed,version,skipped) {
       if (!owned.size) return;
       if (deferImages() || version!==controlVersion) { checkRepairs = true; return; }
       const controller = fetching = new AbortController();
@@ -181,6 +223,7 @@
         const image = await request(path(id,n)+(hash ? '?revision='+hash : ''),{
           signal:AbortSignal.any([signal,AbortSignal.timeout(20000)])
         });
+        if ([404,410].includes(image.status)) return {missing:true};
         if (!image.ok) throw Error();
         return {image,hash,previous};
       },controller.signal,2);
@@ -189,19 +232,21 @@
           const result = await images.take(n);
           if (interrupted()) { checkRepairs = true; return; }
           if (!result || !store.has(id,n) || !needed(n)) continue;
+          if (result.missing) { skipped.push(n); continue; }
           const {image,hash,previous} = result;
           if (previous!==store.translationRevision?.(id,n)) continue;
           try {
             const blob = await store.storeTranslation(id,n,image,hash,undefined,controller.signal);
             if (store.translated(id,n)) env.dispatchEvent(new CustomEvent('panel:translation-saved',{detail:{id,page:n,repair:hash && blob}}));
-          } catch {
+          } catch (error) {
             if (interrupted()) { checkRepairs = true; return; }
+            if (error?.code==='PAGE') { skipped.push(n); continue; }
             return 'Не удалось сохранить перевод';
           }
         }
-      } catch (error) {
+      } catch {
         checkRepairs = true;
-        if (!interrupted()) throw error;
+        if (!interrupted()) return 'Перевод недоступен';
       } finally {
         images.stop();
         controller.abort();
@@ -235,13 +280,8 @@
       for (const [id,items] of books) {
         if (unavailable() || env.document?.hidden) break;
         const owned = new Set();
-        const message = (text,item) => {
-          if (messages.get(item.id) === text) return;
-          messages.set(item.id,text);
-          env.dispatchEvent(new Event('panel:translation-status'));
-        };
         try {
-          const {ready=[],pending=[],failed=[],revisions={},paused=false} = catalog[id] || {};
+          const {ready=[],pending=[],failed=[],failureReasons,revisions={},paused=false} = catalog[id] || {};
           if (version!==controlVersion) return;
           const active = pending.length || failed.length || items.some(item =>
             item.ru<item.total && (ready.length || item.ru || item.smart && !disabled && catalog[id]));
@@ -254,27 +294,23 @@
               const selected = () => env.PanelSmart.windowIds().has(item.issueId);
               await smart(item,null,selected,catalog[id]).catch(() => {});
             }
-            const requested = n => n>=item.first && n<=item.last && needed(n);
+            const inRange = n => Number.isSafeInteger(n) && n>=item.first && n<=item.last;
+            const requested = n => inRange(n) && needed(n);
             const within = n => requested(n) && store.has(id,n);
             for (const n of ready) if (within(n)) owned.add(n);
-            // Перевод может опережать загрузку оригиналов. Для повтора показываем
-            // только те страницы с ошибкой, которые уже можно открыть на устройстве.
-            const status = [];
-            if (!paused && pending.some(requested)) {
-              delay = 8000;
-              status.push('Готовим перевод');
-            }
-            const errors = [...new Set(failed.filter(within))].sort((a,b)=>a-b);
-            if (errors.length) {
-              const rest = errors.length>3 ? ' и ещё '+(errors.length-3) : '';
-              status.push('Ошибка перевода на стр. '+errors.slice(0,3).join(', ')+rest);
-            }
-            message(status.join(' · '),item);
+            const preparing = !paused && pending.some(requested);
+            if (preparing) delay = 8000;
+            message(item.id,{bookId:id,pending:preparing,ready:new Set(ready.filter(inRange)).size,
+              failed:[...new Set(failed.filter(inRange))].sort((a,b)=>a-b),failureReasons});
           }
-          const warning = await saveReady(id,owned,revision,needed,version);
-          if (warning) for (const item of items) message(warning,item);
+          const skipped = [];
+          const warning = await saveReady(id,owned,revision,needed,version,skipped);
+          if (skipped.length || warning) for (const item of items) {
+            const files = skipped.filter(n=>n>=item.first && n<=item.last).sort((a,b)=>a-b);
+            message(item.id,{...messages.get(item.id),skipped:files,warning});
+          }
         } catch {
-          for (const item of items) message('Перевод недоступен',item);
+          for (const item of items) message(item.id,{...messages.get(item.id),warning:'Перевод недоступен'});
         }
       }
       return delay;
@@ -294,8 +330,8 @@
       },delay);
       timer.unref?.();
     }
-    return {path,image,queue,check,confirmRetry,sync,watch,resume,smart,refresh,status:id => messages.get(id),
-      setPaused,confirmResume,paused:id => controls.get(id)};
+    return {path,image,queue,check,confirmRetry,sync,watch,resume,smart,refresh,details,status:id => details(id).text,
+      setSmartLayout,setPaused,confirmResume,paused:id => controls.get(id)};
   }
   if (typeof module !== 'undefined') { module.exports={create};return; }
   const api = root.PanelTranslations = create(root.PanelOffline,root);

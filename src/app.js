@@ -1,6 +1,5 @@
-import { readingOrder } from './order.js';
+import { profile } from './profile.js';
 import { issueOnlyIds } from './book-arcs.js';
-import { SERIES } from './issues.js';
 import { bestCopy, chapterURL, chaptersByBook, editionActions, marvelURL, showContents, volumeFor } from './editions.js';
 import { clearSavedFilter, localBooksForShelf, rememberIssue, savedOnly, shelfArt, showResume, volumeFocus, volumeSummary } from './shelf.js';
 import { activeQueueForIssue, renderArcs, resetArcs } from './arc-view.js';
@@ -25,12 +24,9 @@ function restoreLocal() {
     b.page = Math.min(b.page,b.pages);
   }
 }
-const defaults = readingOrder(SERIES);
+const defaults = profile.defaults || [];
 const original = new Map(defaults.map((book, index) => [String(book.id), {...book, position:index+1}]));
-const russian = [
-  [/^new avengers/i,'новые мстители'], [/^avengers/i,'мстители'], [/^infinity/i,'бесконечность'],
-  [/secret wars/i,'секретные войны тайные войны'], [/battleworld/i,'батлворлд баттлворлд мир битв']
-];
+const russian = profile.synonyms || [];
 const validID = id => /^[1-9]\d{0,11}$/.test(id);
 function issueID(text) {
   const value = text.trim();

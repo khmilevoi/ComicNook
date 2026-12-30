@@ -1,6 +1,6 @@
-"""Import the confirmed local English collections into Panel staging on Windows.
+"""Import the configured archives into Panel staging on Windows.
 
-Run one process at a time: python -B tools/import_doomsday.py <id> [<id> ...]
+Run one process at a time: python -B tools/import_originals.py <id> [<id> ...]
 The original archives are only read. JPEG bodies are preserved byte for byte.
 """
 
@@ -15,51 +15,28 @@ import subprocess
 import tempfile
 import zipfile
 
-from PIL import Image, ImageOps
+import library_profile
 
 from import_archives import LIBRARY, STAGE, TAR, check_path, downloads, encode, ensure_dir, require, save
 
 
-MANIFEST = STAGE / "doomsday.json"
-SERIES = "Avengers by Jonathan Hickman - The Complete Collection"
-BOOKS = {
-    f"hickman-avengers-{n}": (
-        f"Avengers by Jonathan Hickman · Vol. {n}",
-        f"{SERIES} v{n:02} ({year}) (Digital) (EJGriffin-Empire).cbz",
-        size, pages, f"{SERIES} v{n:02}", "zzzzzzzzzzz.jpg",
-    )
-    for n, (year, size, pages) in enumerate([
-        (2020, 420693768, 330),
-        (2020, 447388206, 338),
-        (2021, 663919931, 506),
-        (2021, 645097476, 515),
-        (2022, 615606281, 516),
-    ], 1)
-}
-BOOKS["avengers-world"] = (
-    "Avengers World · The Complete Collection",
-    "Avengers World - The Complete Collection (2019) (Digital) (Zone-Empire).cbr",
-    863566276, 510, "Avengers World - The Complete Collection", "zWater.jpg",
-)
-BOOKS["battleworld-2025-tpb"] = (
-    "Battleworld · Vol. 1 (2026)",
-    "Battleworld v01 (2026) (digital) (Marika-Empire).cbz",
-    446856079, 135, "P", None,
-)
+MANIFEST = STAGE / "partial-originals.json"
 
 
-def ordered(entries, pages, prefix, extra):
+def ordered(entries, book):
+    prefix, digits, extra = book["prefix"], book["digits"], book.get("extra")
+    start = book["start"]
+    require(type(start) is int and start >= 0 and type(digits) is int and 1 <= digits <= 8, "Invalid numbering")
     # Exact ASCII names exclude path components, streams, control bytes and executables.
     by_name = {}
     for name, size in entries:
         require(name not in by_name and 0 < size <= 24 * 1024**2, "Duplicate or invalid member")
         by_name[name] = size
-    if prefix == "P":
-        names = [f"P{n:05}.jpg" for n in range(1, pages + 1)]
-    else:
-        names = [f"{prefix}-{n:03}.jpg" for n in range(pages - bool(extra))]
+    names = [f"{prefix}{n:0{digits}}.jpg" for n in range(start, start + book["pages"] - bool(extra))]
     if extra:
         names.append(extra)
+    require(all(name.isascii() and name.isprintable() and not any(c in name for c in "/\\:")
+                for name in names) and len(set(names)) == book["pages"], "Invalid page name")
     if "ComicInfo.xml" in by_name:
         require(by_name.pop("ComicInfo.xml") <= 1024**2, "Oversized metadata")
     require(set(by_name) == set(names), "Unexpected entry, wrong volume or missing page")
@@ -69,7 +46,7 @@ def ordered(entries, pages, prefix, extra):
     return {name: n for n, name in enumerate(names, 1)}
 
 
-def images(source, pages, prefix, extra):
+def images(source, config):
     if source.suffix.lower() == ".cbz":
         with zipfile.ZipFile(source) as book:
             entries = []
@@ -80,7 +57,7 @@ def images(source, pages, prefix, extra):
                         item.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED),
                         "Non-regular or unsupported ZIP entry")
                 entries.append((item.filename, item.file_size))
-            for name, number in ordered(entries, pages, prefix, extra).items():
+            for name, number in ordered(entries, config).items():
                 yield number, book.read(name)
         return
 
@@ -93,7 +70,7 @@ def images(source, pages, prefix, extra):
         parts = line.split(None, 8)
         require(line.startswith(b"-") and len(parts) == 9, "Non-regular RAR entry")
         entries.append((parts[8].decode("ascii"), int(parts[4])))
-    numbers = ordered(entries, pages, prefix, extra)
+    numbers = ordered(entries, config)
     with subprocess.Popen([TAR, "-xOf", source], stdout=subprocess.PIPE) as proc:
         try:
             for name, size in entries:
@@ -114,6 +91,8 @@ def source_identity(path):
 
 
 def validate_page(folder, number, data):
+    from PIL import Image, ImageOps
+
     with Image.open(io.BytesIO(data), formats=["JPEG"]) as image:
         require(image.width * image.height <= 50_000_000, "Oversized JPEG")
         if number == 1:
@@ -127,8 +106,9 @@ def validate_page(folder, number, data):
     save(folder / f"{number}.jpg", data)
 
 
-def prepare(key):
-    title, filename, size, pages, prefix, extra = BOOKS[key]
+def prepare(key, books):
+    row = books[key]
+    title, filename, size, pages = row["title"], row["file"], row["size"], row["pages"]
     directory = downloads()
     check_path(directory)
     source = directory / filename
@@ -141,18 +121,18 @@ def prepare(key):
     if os.path.lexists(MANIFEST):
         check_path(MANIFEST)
         previous = MANIFEST.read_bytes()
-        for row in json.loads(previous):
-            old = row["id"]
-            require(old in BOOKS and old not in records and row["pages"] == BOOKS[old][3],
+        for previous_row in json.loads(previous):
+            old = previous_row["id"]
+            require(old in books and old not in records and previous_row["pages"] == books[old]["pages"],
                     "Unexpected manifest record")
-            records[old] = row
+            records[old] = previous_row
     require(key not in records, f"Book already prepared: {key}")
     print("Preparing", key, pages, "pages", flush=True)
-    with tempfile.TemporaryDirectory(dir=STAGE, prefix=".doomsday-") as tmp:
+    with tempfile.TemporaryDirectory(dir=STAGE, prefix=".originals-") as tmp:
         output = Path(tmp) / key
         output.mkdir()
         total = 0
-        for n, data in images(source, pages, prefix, extra):
+        for n, data in images(source, row):
             validate_page(output, n, data)
             total += len(data)
         expected = {"cover.jpg", *(f"{i}.jpg" for i in range(1, pages + 1))}
@@ -160,7 +140,7 @@ def prepare(key):
         require(source_identity(source) == identity, "Source changed while importing")
         total += (output / "cover.jpg").stat().st_size
         records[key] = {"id": key, "title": title, "pages": pages}
-        data = [records[k] for k in BOOKS if k in records]
+        data = [records[k] for k in books if k in records]
         temp = Path(tmp) / "manifest.json"
         save(temp, (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode())
         require((MANIFEST.read_bytes() if MANIFEST.exists() else None) == previous,
@@ -176,10 +156,12 @@ def prepare(key):
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("ids", nargs="+", choices=list(BOOKS))
+    cli.add_argument("ids", nargs="+")
     args = cli.parse_args()
+    books = {b["id"]: b for b in library_profile.books(STAGE, "originals")}
+    require(set(args.ids) <= set(books), "Unknown requested ID")
     require(len(set(args.ids)) == len(args.ids), "Duplicate requested ID")
     ensure_dir(STAGE)
     ensure_dir(LIBRARY)
     for key in args.ids:
-        prepare(key)
+        prepare(key, books)

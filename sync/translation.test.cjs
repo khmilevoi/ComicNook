@@ -167,15 +167,44 @@ test('layout-only releases leave paid state independent and geometry follows man
   assert.equal(calls,1);
 });
 
+test('a reviewed overview has zero stops, optional flags and no dependency on a JPEG',async t=>{
+  const book = await setup(t,null,false,async()=>{throw Error();});
+  for (const n of [1,2,3]) writeFileSync(book.source(n),picture(n));
+  const {manifest,row} = publish(book,1,picture(11));
+  const options = {cover:false,ordered:false,editorial:false};
+  const frames = [[0,0,10000,10000]];
+  const pages = {
+    1:{...row,frames:[],options},
+    2:{source:sha(picture(2)),frames:[],options:{}},
+    3:{source:sha(picture(3)),frames,options:{cover:true}}
+  };
+  writeFileSync(manifest,JSON.stringify({id:'book',pages}));
+  const response = await book.get('/book/layout');
+  assert.deepEqual((await response.json()).pages,{
+    1:[row.source,[],[],options],2:[pages[2].source,[],[]],3:[pages[3].source,frames,[],pages[3].options]
+  });
+  pages[1].options = {ordered:true};
+  writeFileSync(manifest,JSON.stringify({id:'book',pages}));
+  assert.notEqual((await book.get('/book/layout')).headers.get('etag'),response.headers.get('etag'));
+  writeFileSync(book.source(2),picture(8));
+  assert.deepEqual(Object.keys((await (await book.get('/book/layout')).json()).pages),['1','3']);
+  assert.equal((await book.get('/book/1.jpg')).status,200);
+});
+
 test('bad editorial frames never invalidate an existing translation or leak arbitrary fields',async t=>{
   const book = await setup(t,null,false,async()=>{throw Error();});
   writeFileSync(book.source(1),picture(1));
   const {manifest,row} = publish(book,1,picture(11));
   const full = [0,0,10000,10000];
-  for (const frames of [[],[null],[[0,0,0,10000]],[[0,0,1.1,10000]],[[0,0,10000,10001]],
+  const invalid = [[null],[[0,0,0,10000]],[[0,0,1.1,10000]],[[0,0,10000,10001]],
     [[0,0,1,1,0,0,2,0,1,1]],[[...full,0,0,1,1,2,2]],[[...full,0,0,1,0,1,1,2]],
-    [[...full,...Array(130).fill(1)]],Array(129).fill(full)]) {
-    writeFileSync(manifest,JSON.stringify({id:'book',pages:{1:{...row,frames}}}));
+    [[...full,...Array(130).fill(1)]],Array(129).fill(full)].map(frames=>({frames}));
+  invalid.push({frames:[],dialogues:[{x:.1,y:.3,w:.1,h:.2}]});
+  for (const options of [null,[],{unknown:true},{ordered:1},{editorial:'false'},{cover:null}]) {
+    invalid.push({frames:[full],options});
+  }
+  for (const patch of invalid) {
+    writeFileSync(manifest,JSON.stringify({id:'book',pages:{1:{...row,...patch}}}));
     assert.deepEqual((await (await book.get('/book/layout')).json()).pages,{});
     assert.equal((await book.get('/book/1.jpg')).status,200);
   }
@@ -461,6 +490,30 @@ test('only repaired ready images advertise a valid digest and allow a versioned 
   assert.equal((await get('/book/1.jpg?revision=bad')).status,404);
 });
 
+test('one JPEG disappearing after a ready poll is a GET miss, not a storage outage or paid retry',async t=>{
+  const outputs = [];
+  const {post,get,wait} = await setup(t,async(_,out)=>{
+    outputs.push(out);
+    writeFileSync(out,'result');
+  });
+  await post({pages:[1,2],intent:'reading'});
+  await wait({ready:[1,2]});
+  const status = async()=>(await (await get('?ids=book')).json()).book;
+  assert.deepEqual((await status()).ready,[1,2]);
+  rmSync(outputs[0]);
+  assert.equal((await get('/book/1.jpg')).status,404);
+  assert.equal(await (await get('/book/2.jpg')).text(),'result');
+  assert.deepEqual(await status(),{ready:[2],pending:[],failed:[1],failureReasons:{1:'missing'}});
+  assert.equal((await post({page:1})).status,503);
+  const fs = require('node:fs/promises');
+  t.mock.method(fs,'lstat',async()=>{throw Object.assign(Error(),{code:'ENOENT'});});
+  assert.equal((await get('/book/1.jpg')).status,503);
+  fs.lstat.mock.restore();
+  t.mock.method(fs,'readFile',async path=>{throw Object.assign(Error(),{path,code:'EIO'});});
+  assert.equal((await get('/book/2.jpg')).status,503);
+  assert.equal(outputs.length,2);
+});
+
 test('translation serves only valid geometry matching the exact JPEG, even after restart',async t=>{
   let output;
   const {post,get,wait,restart} = await setup(t,async(_,out)=>{output=out;writeFileSync(out,'result');});
@@ -654,6 +707,73 @@ test('restart resumes queued work but never repeats an interrupted charge',async
   await post({page:1,retry:true});
   await wait({ready:[1,2]});
   assert.equal(calls,3);
+});
+
+test('download reports allowlist provider failures, keep old page errors and never replay a charge',async t=>{
+  for (const reason of ['network','rate_limit','temporary','bad_response','unavailable','private diagnostic']) {
+    let calls = 0, cooldown;
+    const book = await setup(t,async()=>{calls++;throw Error(reason);},false,undefined,
+      (resume,ms)=>{cooldown=ms;return resume;});
+    await book.post({page:1});
+    await book.wait({failed:[1]});
+    const safe = reason==='private diagnostic' ? 'processing' : reason;
+    const expected = {ready:[],pending:[],failed:[1],failureReasons:{1:safe}};
+    const status = async()=>(await (await book.get('?ids=book')).json()).book;
+    assert.deepEqual(await status(),expected);
+    assert.equal(cooldown,safe==='processing' ? undefined : 30000);
+    await book.restart();
+    assert.deepEqual(await status(),expected);
+    assert.deepEqual(await (await book.post({page:1})).json(),
+      {status:'failed',error:safe==='processing' ? 'processing' : 'unavailable'});
+    assert.equal(calls,1);
+  }
+});
+
+test('a reviewed release during retry shadows failures without unlocking other copies of the original',async t=>{
+  const timer = Promise.withResolvers(), published = Promise.withResolvers();
+  let calls = 0;
+  const book = await setup(t,async()=>{calls++;throw Error('network');},false,undefined,
+    resume=>{timer.resolve(resume);return resume;});
+  const {source,get,post,wait} = book;
+  for (const n of [1,3]) writeFileSync(source(n),picture(1));
+  await post({page:1});
+  await wait({failed:[1]});
+  const resume = await timer.promise;
+  await post({page:1,retry:true});
+  const fs = require('node:fs/promises');
+  const read = fs.readFile;
+  t.mock.method(fs,'readFile',async(path,...args)=>{
+    const data = await read(path,...args);
+    if (path===source(1)) published.resolve(publish(book,1,picture(11)));
+    return data;
+  });
+  resume();
+  const {revision} = await published.promise;
+  await post({page:3});
+  await wait({ready:[1],failed:[3],revisions:{1:revision}});
+  const report = (await (await get('?ids=book')).json()).book;
+  assert.deepEqual(report.failureReasons,{3:'network'});
+  const image = await post({page:1,retry:true});
+  assert.equal(sha(Buffer.from(await image.arrayBuffer())),revision);
+  assert.equal(calls,1);
+});
+
+test('an explicit retry consumes its permission before starting and never repeats after restart',async t=>{
+  const started = Promise.withResolvers();
+  let calls = 0;
+  const {post,wait,restart} = await setup(t,async(_,out,signal)=>{
+    if (++calls===1) throw Error('processing');
+    started.resolve();
+    await new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(Error('interrupted'))));
+  });
+  await post({page:1});
+  await wait({failed:[1]});
+  await post({page:1,retry:true});
+  await started.promise;
+  await restart();
+  await wait({failed:[1]});
+  assert.deepEqual(await (await post({page:1})).json(),{status:'failed',error:'interrupted'});
+  assert.equal(calls,2);
 });
 
 test('provider outage pauses only translations and never replays a claimed page',async t=>{

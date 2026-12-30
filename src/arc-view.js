@@ -4,7 +4,8 @@ import { artwork, byName, render, resetFilters, state } from './app.js';
 import { bestCopy, chooseCopy, editionSlots, libraryIssues, mediaType } from './editions.js';
 import { shelfArt, shelfRecord, searchMatcher } from './shelf.js';
 import { arcCatalog, arcTree } from './arcs.js';
-import { invisibles, invisiblesEdition } from './book-arcs.js';
+import { routeEdition, routeByKey } from './book-arcs.js';
+import { profile, guideConfig } from './profile.js';
 
 // Keep navigation on this device. Searching should never lose a reader's place.
 let view = {id:'catalog',flat:false};
@@ -156,13 +157,12 @@ function arcCard(node,queues) {
   button.dataset.arc = node.id;
   button.setAttribute('aria-label',node.title);
   button.onclick = () => navigate(node.id);
-  const first = node.books.find(book => book.id !== 'local-'+invisibles.preview+'-1' &&
-    book.id !== 'local-'+invisibles.secondPreview+'-1') || node.books[0];
+  const first = node.books.find(book => !profile.skipCovers?.some(id =>
+    book.id === 'local-'+id+'-1')) || node.books[0];
   const copy = bestCopy(first.id);
   const cover = copy ? shelfArt(first,copy,true) : artwork(first);
   const info = make('span','caption');
-  if (node.editions) info.append(make('small','arcFormat',
-    node.readingKey === invisibles.collected ? 'Том 1 · Deluxe Edition' : 'Том 1 · Отдельные выпуски'));
+  if (node.caption) info.append(make('small','arcFormat',node.caption));
   const active = queues.find(queue => queue.key === (node.readingKey || node.id));
   const progress = arcProgress(node.books,false,active);
   button.setAttribute('aria-description',progress.textContent);
@@ -179,7 +179,7 @@ function editionPicker(node,queues) {
   options.setAttribute('role','group');
   options.setAttribute('aria-label','Издание');
   for (const edition of node.editions) {
-    const option = make('button','',edition.id === invisibles.key ? 'Отдельные выпуски' : 'Deluxe Edition');
+    const option = make('button','',edition.label || edition.title);
     option.setAttribute('aria-pressed',String(edition.id === node.readingKey));
     option.onclick = () => {
       PanelArcs.selectEdition(edition.id);
@@ -187,13 +187,10 @@ function editionPicker(node,queues) {
     };
     options.append(option);
   }
-  area.append(make('strong','','Издание первого тома'),options);
-  const note = node.readingKey === invisibles.collected
-    ? 'Deluxe Edition охватывает № 1–25 первого тома. King Mob in Hexy уже в первой книге. Тома 2 и 3 идут отдельными выпусками.'
-    : 'Превью открывают первый и второй тома. King Mob in Hexy идёт между № 4 и № 5 первого тома.';
-  area.append(make('p','arcEditionNote',note));
-  const other = queues.find(queue => invisiblesEdition(queue.key) &&
-    invisiblesEdition(queue.key) !== node.readingKey);
+  area.append(make('strong','',node.heading || 'Издание'),options);
+  if (node.note) area.append(make('p','arcEditionNote',node.note));
+  const other = queues.find(queue => routeByKey.get(queue.key)?.group === routeByKey.get(node.readingKey)?.group &&
+    routeEdition(queue.key) !== node.readingKey);
   if (other) area.append(make('p','arcEditionNotice',
     'Сейчас активна арка «'+other.title+'». При запуске этого издания прежняя очередь остановится, закладка сохранится.'));
   return area;
@@ -294,15 +291,15 @@ function renderArcs(source,name,query,group,savedOnly) {
   renderActiveArcs(queues,filtered || catalog);
   if (!name) return {books:source};
   const board = catalog ? libraryIssues().map(issue => shelfRecord(issue)) : source;
-  const root = catalog ? arcCatalog(source,board,PanelArcs.selectedEdition()) : null;
+  const root = catalog ? arcCatalog(source,board,PanelArcs.selectedEdition) : null;
   const path = catalog ? arcPath(root,view.id) || [root] : [];
   const node = path.at(-1);
   const atRoot = node === root;
   const keys = path.map(item => item.readingKey || item.id);
   const local = !catalog || node.id.startsWith('local:');
   const edition = path.find(item => item.editions)?.readingKey;
-  const relevant = queues.filter(queue => queue.key.startsWith(local ? 'local:' : 'doom:') &&
-    (!edition || !invisiblesEdition(queue.key) || invisiblesEdition(queue.key) === edition));
+  const relevant = queues.filter(queue => queue.key.startsWith(local ? 'local:' : guideConfig.key+':') &&
+    (!edition || !routeEdition(queue.key) || routeEdition(queue.key) === edition));
   relevant.sort((a,b) => keys.indexOf(a.key) - keys.indexOf(b.key));
   for (const queue of relevant) {
     for (const issue of queue.books) activeIssueQueues.set(String(issue.id),queue);

@@ -122,12 +122,37 @@ class ReviewedUpload(unittest.TestCase):
         self.run_import('publish', [new], old)
         self.assertNotIn('frames', self.run_import('verify')['data']['pages']['1'])
 
+    def test_overview_preserves_jpeg_and_requires_empty_text_after_merge(self):
+        (self.package / 'jpg').mkdir()
+        jpeg = self.package / 'jpg' / '1.jpg'
+        jpeg.write_bytes(self.translated)
+        first = self.entry | dict(frames=[PAGE], text=[TEXT])
+        before = self.run_import('publish', [first], 'none')['after']
+        jpeg.unlink()
+        jpeg.parent.rmdir()
+        flags = dict(cover=False, ordered=False, editorial=False)
+        overview = self.entry | dict(frames=[], options=flags)
+        with self.assertRaises(ValueError):
+            self.run_import('publish', [overview], before)
+        second = self.entry | dict(page=2, frames=[], options={})
+        result = self.run_import('publish', [overview | dict(text=[]), second], before)
+        self.assertEqual((result['frames'], result['translations'], result['upload']), (2, 1, 0))
+        data = self.run_import('verify', expect=result['after'])['data']
+        self.assertEqual(data['pages']['1']['revision'], self.revision)
+        self.assertEqual(upload.layout(data, 2)['pages'], {
+            '1': [first['sha256'], [], [], flags], '2': [first['sha256'], [], []]})
+
     def test_reject_bad_inputs_before_publication(self):
-        for changes in (dict(page=True), dict(page=3), dict(sha256='../other'), dict(frames=[]),
+        for changes in (dict(page=True), dict(page=3), dict(sha256='../other'),
+                        dict(frames=[], text=[TEXT]), dict(options=None), dict(options=[]),
+                        dict(options=dict(cover=0)), dict(options=dict(ordered='true')),
+                        dict(options=dict(other=True)), dict(options=dict(editorial=1)),
                         dict(frames=[PAGE]*129), dict(text=[TEXT]*513), dict(text=[[True]*4]),
                         dict(frames=[PAGE + [0, 0, 1, 1, 2, 2]]), dict(text=[[1, 0, 10001, 30]])):
             with self.subTest(field=next(iter(changes))), self.assertRaises(ValueError):
                 self.run_import('publish', [self.entry | dict(frames=[PAGE]) | changes], 'none')
+        with self.assertRaises(ValueError):
+            self.run_import('publish', [self.entry | dict(options=dict(ordered=True))], 'none')
         with self.assertRaises(ValueError):
             self.run_import('publish', [self.entry | dict(frames=[PAGE])]*2, 'none')
         with self.assertRaises(ValueError):

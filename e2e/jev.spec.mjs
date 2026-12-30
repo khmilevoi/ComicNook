@@ -27,6 +27,9 @@ async function blankBook(page, context, origin) {
 test('Скачанные кадры доступны после перезагрузки без сети', async ({ page, context, origin }) => {
   const sha256 = await blankBook(page, context, origin);
   const requests = [];
+  await context.route(origin + '/api/translation/orbit/layout', (route) =>
+    route.fulfill({ json: { version: 1, id: 'orbit', count: 8, pages: {} } }),
+  );
   await context.route(origin + '/api/jev/panels', (route) => {
     const req = route.request();
     requests.push([
@@ -72,6 +75,8 @@ test('Редакционные кадры новой книги работают
   const sha = await blankBook(page, context, origin);
   const frames = [[0, 0, 10000, 5000], [0, 5000, 10000, 10000]];
   const pages = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [i + 1, [sha, frames, []]]));
+  pages[1].push({ cover: false, ordered: false, editorial: false });
+  pages[2] = [sha, [], []];
   const requests = [];
   await context.route(origin + '/api/translation/orbit/layout', (route) => {
     requests.push('layout');
@@ -88,6 +93,10 @@ test('Редакционные кадры новой книги работают
   await page.getByRole('button', { name: 'Действия · Орбита' }).click();
   await page.getByRole('button', { name: 'Скачать книгу · Орбита' }).click();
   await expect(page.locator('#downloadList')).toContainText('Скачано · 8 стр.');
+  // Разметка должна попасть в кэш уже при скачивании, до первого входа в читалку.
+  await expect.poll(() => page.evaluate(async () =>
+    !!await (await caches.open('panel-editorial-v1')).match('/api/translation/orbit/layout'),
+  )).toBe(true);
   await page.getByRole('link', { name: 'Читать · Орбита' }).click();
   for (const offline of [false, true]) {
     if (offline) {

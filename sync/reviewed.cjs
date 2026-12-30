@@ -28,8 +28,11 @@ function rectangle({x,y,w,h}) {
   return [x,y,x+w,y+h].map(v=>Math.round(v*10000));
 }
 
-function layout(frames,dialogues) {
-  if (!Array.isArray(frames) || !frames.length || frames.length>128 || !frames.every(frame)) return;
+function layout(frames,dialogues,options={}) {
+  // Пустой список закрепляет обзор страницы без остановок. Нет поля — нет разметки.
+  if (!Array.isArray(frames) || (!frames.length && dialogues.length) || frames.length>128 || !frames.every(frame)) return;
+  if (!options || typeof options!=='object' || Array.isArray(options) ||
+      !Object.entries(options).every(([key,value])=>['cover','ordered','editorial'].includes(key) && typeof value==='boolean')) return;
   const text = [];
   for (const box of dialogues) {
     const area = rectangle(box);
@@ -41,7 +44,7 @@ function layout(frames,dialogues) {
     }
     text.push(area);
   }
-  return {frames,text};
+  return {frames,text,options};
 }
 
 function panel([l,t,r,b,...vertices]) {
@@ -92,7 +95,7 @@ module.exports = function reviewed(root,cache,geometry) {
         if (!Number.isSafeInteger(n) || n<1 || n>10000 || key!==String(n) || !digest(item?.source)) continue;
         try {
           const dialogues = geometry(item.dialogues===undefined ? [] : item.dialogues);
-          const drawing = layout(item.frames,dialogues);
+          const drawing = layout(item.frames,dialogues,item.options);
           const revision = digest(item.revision) ? item.revision : undefined;
           if (drawing || revision) pages.set(n,{source:item.source,revision,dialogues,drawing});
         } catch { /* Повреждённая запись не скрывает остальные страницы. */ }
@@ -171,7 +174,9 @@ module.exports = function reviewed(root,cache,geometry) {
       for (const n of book.pages.keys()) {
         if (n>count) continue;
         const row = await check(id,book,n,false,true);
-        if (row) pages[n] = [row.source,row.frames,row.text];
+        if (!row) continue;
+        pages[n] = [row.source,row.frames,row.text];
+        if (Object.keys(row.options).length) pages[n].push(row.options);
       }
       if (regular(book.manifest,maxManifest)!==book.version) throw Error('changed');
     }

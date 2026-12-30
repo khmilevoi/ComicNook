@@ -5,7 +5,7 @@ const {scriptSource} = require('../tools/script-source.cjs');
 const {createEditorialStore,editorialLayout} = runInNewContext(
   ['reviewed-layout','editorial'].map(scriptSource).join('\n')+
     '\n;({createEditorialStore,editorialLayout})',
-  {AbortSignal,TextDecoder,arkham:{id:'bundled',pages:[['b'.repeat(64),[[0,0,5000,10000]],[]]]}}
+  {AbortSignal,TextDecoder}
 );
 const book = {id:'sample',pages:1,local:true};
 const sha = 'a'.repeat(64), etag = '"'+sha+'"';
@@ -57,7 +57,9 @@ test('неполный ответ, неверные рамки и превыше
   assert.ok(saved);
   const invalid = [
     {count:2},{id:'other'},{version:2},{pages:{2:row}},{pages:{'01':row}},
-    ...[['bad',[frame],[]],[sha,[],[]],[sha,Array(129).fill(frame),[]],
+    ...[['bad',[frame],[]],[sha,[],[dialogue]],[sha,Array(129).fill(frame),[]],
+      [...row,null],[...row,[]],[...row,{cover:1}],[...row,{ordered:'false'}],
+      [...row,{editorial:null}],[...row,{extra:true}],[...row,{},{}],
       [sha,[[0,0,10001,10000]],[]],[sha,[[...frame,0,0,1,1,2,2]],[]],
       [sha,[[0,0,100,100,0,0,10,0,0,101]],[]],[sha,[frame],Array(513).fill(dialogue)],
       [sha,[frame],[[...frame,100,0,10,90]]],[sha,[frame],[[0,1,2.5,3]]]
@@ -73,10 +75,30 @@ test('неполный ответ, неверные рамки и превыше
   }
 });
 
-test('серверная версия приоритетна, встроенная остаётся для другого SHA того же издания',()=>{
-  const bundled = {...book,id:'bundled'};
-  const data = {...edition,id:bundled.id};
-  assert.equal(editorialLayout(bundled,1,sha,data).panels[0].w,1);
-  assert.equal(editorialLayout(bundled,1,'b'.repeat(64),data).panels[0].w,0.5);
-  assert.equal(editorialLayout(book,1,sha,data),undefined);
+test('целая страница, отсутствие разметки и независимые настройки чтения',async()=>{
+  const volume = {...book,pages:5};
+  const data = {...edition,count:5,pages:{
+    1:[sha,[],[],{cover:false,editorial:false}],
+    2:[...row,{ordered:false,cover:true}],
+    4:[...row,{editorial:false}],
+    5:row
+  }};
+  const store = createEditorialStore({location:{protocol:'http:'},fetch:()=>Response.json(data)},()=>{});
+  assert.equal(store.known(volume),false);
+  await store.prepare(volume);
+  assert.equal(store.known(volume),true);
+  const page = n=>editorialLayout(volume,n,sha,store.get(volume.id));
+  assert.equal(page(1).panels.length,0);
+  assert.equal(page(1).cover,false);
+  assert.equal(page(1).editorial,undefined);
+  assert.equal(page(2).cover,true);
+  assert.equal(page(2).editorial,volume.id);
+  assert.equal(page(2).dialogues[0].readingIndex,undefined);
+  assert.equal(page(3),undefined);
+  assert.equal(page(4).editorial,undefined);
+  assert.equal(page(4).dialogues[0].readingIndex,0);
+  assert.equal(page(5).editorial,volume.id);
+  assert.equal(page(5).cover,false);
+  assert.equal(editorialLayout(volume,5,'b'.repeat(64),data),undefined);
+  assert.equal(editorialLayout(volume,5,sha),undefined);
 });

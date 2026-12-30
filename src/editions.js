@@ -1,90 +1,22 @@
-import { extraChapters } from './extra-chapters.js';
+import { profile, volumeGroups } from './profile.js';
 import { wholeBookIds, issueOnlyIds, connectBookArcs } from './book-arcs.js';
 import { $, icon, make } from './dom.js';
-import { byName, defaults, group, localBooks, validID } from './app.js';
+import { defaults, group, localBooks, validID } from './app.js';
 import { openShelfIssue } from './shelf.js';
 
-// Values are one-based positions in these specific files, including their front matter.
-// An edition without a verified page is still readable as a volume.
-const chapterStarts = {
-  'new-avengers-vol-1': [6,28,53,75,95,116,137,159,180,206,231,255],
-  'new-avengers-vol-2': [6,26,45,66,87,108,129,150,171,192,213],
-  // The last two chapters share a section heading. Their starts follow the scene breaks.
-  'secret-wars-tpb': [4,41,86,109,130,151,178,201,221],
-  'secret-wars': [4,41,86,109,130,151,178,201,221],
-  'secret-wars-journal': [120,142,166,187]
-};
-// Do not resume a numbered issue in the following bonus story.
-const nextStory = {
-  'hickman-avengers-1':250,'hickman-avengers-2':292,
-  'hickman-avengers-3':452,'hickman-avengers-4':487,'hickman-avengers-5':482,
-  'battleworld-2025-tpb':114,
-  'new-avengers-vol-1':278,'new-avengers-vol-2':236,
-  'secret-wars-tpb':257,'secret-wars':256,'secret-wars-journal':208
-};
-const volumes = [
-  {series:'New Avengers',first:1,last:12,caption:'Выпуски № 1–12',files:['new-avengers-vol-1']},
-  {series:'New Avengers',first:13,last:23,caption:'Выпуски № 13–23',files:['new-avengers-vol-2']},
-  {series:'Secret Wars',first:1,last:9,caption:'№ 1–9 · 2 издания',files:['secret-wars-tpb','secret-wars']},
-  {series:'Secret Wars: Battleworld',first:1,last:4,caption:'Battleworld № 1–4',files:['secret-wars-journal']}
-];
-// The Hickman trades interleave several series. These page numbers refer to
-// the exact copies on this server, not to the order in the Marvel catalogue.
-const collectedPages = {
-  'hickman-avengers-1': {
-    Avengers: {1:5,2:29,3:50,4:144,5:166},
-    'New Avengers': {1:74,2:97,3:122,4:187,5:208,6:229}
-  },
-  'hickman-avengers-2': {
-    Avengers: {6:4,7:26,8:48,9:69,10:91,11:114,12:136,13:158,14:204,15:226,16:248,17:270},
-    'New Avengers': {7:181}
-  },
-  'hickman-avengers-3': {
-    Avengers: {18:101,19:174,20:224,21:273,22:342,23:363},
-    'New Avengers': {8:57,9:78,10:151,11:297,12:431},
-    Infinity: {1:6,2:123,3:198,4:248,5:319,6:385}
-  },
-  'hickman-avengers-4': {
-    Avengers: {24:4,25:99,26:120,27:141,28:163,29:188,30:216,31:234,32:254,33:275,34:296},
-    'New Avengers': {13:37,14:59,15:78,16:317,17:338,18:359,19:380,20:401,21:422,22:443,23:464}
-  },
-  'hickman-avengers-5': {
-    Avengers: {35:4,36:69,37:111,38:157,39:199,40:239,41:287,42:329,43:424,44:445},
-    'New Avengers': {24:37,25:90,26:136,27:178,28:220,29:266,30:308,31:349,32:370,33:393}
-  },
-  'avengers-world': {Avengers: {'34.1':301,'34.2':373}},
-  'battleworld-2025-tpb': {Battleworld: {1:6,2:30,3:51,4:72,5:94}}
-};
-// Avengers World also contains issues outside this reading order. Stop
-// resuming at the end of each special, even if the next link is much later.
-const collectedEnds = {
-  'avengers-world': {301:331,373:403}
-};
-const collectedLabels = {
-  'avengers-world':'Avengers World',
-  'battleworld-2025-tpb':'Battleworld (2025)',
-  ...Object.fromEntries([1,2,3,4,5].map(n => ['hickman-avengers-'+n, 'Avengers · Том ' + n]))
-};
-for (const [id, index] of Object.entries(collectedPages)) {
-  volumes.push({files:[id],index,caption:'Оглавление'});
-}
+// Page numbers include covers. A volume without a verified start remains readable.
+const { chapterStarts = {}, nextStory = {}, collectedEnds = {}, labels = {},
+  extraChapters = {}, extraAliases: aliases = [] } = profile;
+const volumes = (profile.volumes || []).map(volume => ({...volume}));
 const volumeFor = new Map();
 const pagesForIssue = new Map();
 const chaptersByBook = new Map();
-const chapterExtras = typeof extraChapters === 'undefined' ? {} : extraChapters;
-// Alias only verified physical copies. Identical titles alone need not mean
-// the same story, especially when series are relaunched under the same name.
-const extraAliases = new Map([
-  ['local-secret-wars-tpb-257','local-secret-wars-256']
-]);
+const extraAliases = new Map(aliases);
 const shelfOrder = [...volumes.filter(v => v.index), ...volumes.filter(v => !v.index)];
 const marvelURL = id => 'https://www.marvelcomicsapp.com/viewer/' + id;
 const editionSlots = new Map();
-const mediaType = id => editionSlots.get(id)?.labels.get(id) ?? (issueOnlyIds.has(id) ? 'Выпуск' : collectedLabels[id] ?? ({
-  'secret-wars':'PDF','secret-wars-tpb':'CBR',
-  'new-avengers-vol-1':'New Avengers · Том 1',
-  'new-avengers-vol-2':'New Avengers · Том 2'
-}[id] || 'Сборник'));
+const mediaType = id => editionSlots.get(id)?.labels.get(id) ??
+  (issueOnlyIds.has(id) ? 'Выпуск' : labels[id] || 'Сборник');
 const mostRecent = books => books.reduce((a,b) => !a || b.opened > a.opened ? b : a, null);
 
 // Каждое издание хранит собственные страницы, закладку и отметки. В очередь
@@ -114,7 +46,7 @@ function connectEditions() {
   editionSlots.clear();
   const manual = new Set(volumes.flatMap(volume => volume.files));
   const alternatives = connectBookArcs(localBooks.filter(book =>
-    book.arc && !manual.has(book.id) && !Object.hasOwn(chapterExtras,book.id)));
+    book.arc && !manual.has(book.id) && !Object.hasOwn(extraChapters,book.id)));
   for (const {key,copies} of alternatives) {
     const labels = new Map(copies.map(book => [book.id,book.arc.edition || book.title]));
     const slot = {key:'panel-edition-v1:'+key,copies,labels};
@@ -170,7 +102,7 @@ function connectEditions() {
       const source = pagesForIssue.get(String(issue.id))?.find(s => s.book === book);
       return source ? [{issue,source}] : [];
     });
-    const entries = wholeBookIds.has(book.id) ? [[1,book.title]] : chapterExtras[book.id] || [];
+    const entries = wholeBookIds.has(book.id) ? [[1,book.title]] : extraChapters[book.id] || [];
     for (const [page,title,end] of entries) {
       if (!Number.isInteger(page) || page < 1 || page > book.pages || !title ||
           chapters.some(c => c.source.page === page) ||
@@ -350,12 +282,11 @@ function editionActions(book,dialog) {
 
 function volumePicker(book) {
   const select = $('#volumePicker');
-  const match = /^(hickman-avengers-|new-avengers-vol-)\d+$/.exec(book.id);
-  const siblings = match ? localBooks.filter(b => b.id.startsWith(match[1]) && chaptersByBook.has(b.id))
-    .sort((a,b) => byName.compare(a.id,b.id)) : [];
+  const ids = volumeGroups.find(group => group.includes(book.id)) || [];
+  const siblings = ids.map(id => localBooks.find(b => b.id === id && chaptersByBook.has(b.id))).filter(Boolean);
   select.hidden = siblings.length < 2;
   select.replaceChildren(...siblings.map(b => {
-    const number = b.id.slice(match[1].length);
+    const number = ids.indexOf(b.id) + 1;
     return new Option('Том '+number+' из '+siblings.length,b.id,false,b === book);
   }));
   select.onchange = () => showContents(siblings.find(b => b.id === select.value));

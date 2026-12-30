@@ -5,6 +5,7 @@ async function expectPage(page, n) {
   const image = page.getByRole('img', { name: `Орбита · Страница ${n}`, exact: true });
   await expect(image).toBeVisible();
   await expect.poll(() => image.evaluate(img => img.naturalWidth)).toBeGreaterThan(0);
+  await expect(page.locator('#paper')).not.toHaveClass(/\bloading\b/);
   await expect(page.getByRole('slider', { name: 'Выбрать страницу' })).toHaveValue(String(n));
   await expect(page.getByRole('button', { name: 'Перейти к странице' })).toHaveText(`${n} / 8`);
 }
@@ -80,19 +81,19 @@ test('a separate issue cover fits the reader and precedes its numbered pages', a
   // Intercept the artwork locally. The actual cover host receives no requests.
   await page.route(/^https:\/\//, route => route.fulfill({ contentType: 'image/png', body }));
   await page.route('**/library/index.json', route => route.fulfill({
-    json: [{ id: 'new-avengers-vol-1', title: 'Сборник', pages: 303 }],
+    json: [{ id: 'orbit-vol-1', title: 'Сборник', pages: 303 }],
   }));
-  await page.route('**/library/new-avengers-vol-1/*.jpg', route => route.continue({
+  await page.route('**/library/orbit-vol-1/*.jpg', route => route.continue({
     url: new URL('/library/orbit/3.jpg', route.request().url()).href,
   }));
   const checks = [];
-  await page.route('**/api/translation/new-avengers-vol-1', route => {
+  await page.route('**/api/translation/orbit-vol-1', route => {
     checks.push(route.request().method());
     return route.fulfill({ json: { ready: [], pending: [], failed: [] } });
   });
   await page.addInitScript(() => globalThis.localStorage.setItem('panel.readingMode', 'panels'));
-  await page.goto('/#read/new-avengers-vol-1/6');
-  const cover = page.getByRole('img', { name: 'Обложка · New Avengers #1', exact: true });
+  await page.goto('/#read/orbit-vol-1/6');
+  const cover = page.getByRole('img', { name: 'Обложка · Orbit #1', exact: true });
   await expect(cover).toBeVisible();
   await expect(cover).toHaveJSProperty('naturalWidth', 300);
   await expect(cover).toHaveCSS('object-fit', 'contain');
@@ -106,7 +107,7 @@ test('a separate issue cover fits the reader and precedes its numbered pages', a
   await expect(page.locator('#folio')).toHaveText('6 / 303');
   await expect(page.locator('#readerChapters')).toContainText('Стр. 1 из 22');
   await expect.poll(() => checks).toContain('GET');
-  await expect(page).toHaveURL('/#read/new-avengers-vol-1/6');
+  await expect(page).toHaveURL('/#read/orbit-vol-1/6');
   const previous = page.locator('#prevPage');
   await expect(previous).toHaveAccessibleName('Обложка выпуска');
   await previous.click();
@@ -122,19 +123,19 @@ test('a separate issue cover fits the reader and precedes its numbered pages', a
   // The same deep link was just resumed. Choosing the chapter explicitly
   // starts it from the cover instead, even though its URL has not changed.
   await page.locator('#readerChapters').click();
-  await page.locator('#chapters a[href$="#read/new-avengers-vol-1/6"]').click();
+  await page.locator('#chapters a[href$="#read/orbit-vol-1/6"]').click();
   await expect(cover).toBeVisible();
   await page.locator('#nextSheet').click();
   await expect(page.getByRole('img', { name: 'Сборник · Страница 6' })).toBeVisible();
   // A restored bookmark at another chapter start should go straight to it.
   await page.route('**/api/progress', route => route.fulfill({
-    json: [['new-avengers-vol-1', { page: [28, 2] }]],
+    json: [['orbit-vol-1', { page: [28, 2] }]],
   }));
   await page.evaluate(() => globalThis.dispatchEvent(new globalThis.Event('online')));
   await expect(page.getByRole('img', { name: 'Сборник · Страница 28' })).toBeVisible();
   await expect(page.locator('#folio')).toHaveText('28 / 303');
   await page.unroute('**/api/progress');
-  const secondCover = page.getByRole('img', { name: 'Обложка · New Avengers #2', exact: true });
+  const secondCover = page.getByRole('img', { name: 'Обложка · Orbit #2', exact: true });
   await expect(previous).toHaveAccessibleName('Обложка выпуска');
   await previous.click();
   await expect(secondCover).toBeVisible();
@@ -147,14 +148,14 @@ test('a separate issue cover fits the reader and precedes its numbered pages', a
   await page.locator('#nextSheet').click();
   await expect(page.locator('#folio')).toHaveText('29 / 303');
   // The counter changes before the image loads. The URL changes after saving the page.
-  await expect(page).toHaveURL('/#read/new-avengers-vol-1/29');
+  await expect(page).toHaveURL('/#read/orbit-vol-1/29');
   await page.getByRole('button', { name: 'В библиотеку' }).click();
   await page.getByRole('button', { name: 'Арки', exact: true }).click();
   await page.getByRole('button', { name: 'Думсдей', exact: true }).click();
   await page.getByRole('button', { name: 'Все подряд', exact: true }).click();
   await page.getByRole('button', { name: 'Сетка', exact: true }).click();
   const issues = page.locator('#shelf article');
-  const current = issues.filter({ has: page.getByText('New Avengers #2', { exact: true }) });
+  const current = issues.filter({ has: page.getByText('Orbit #2', { exact: true }) });
   await expect(issues.locator('.issueProgress')).toHaveCount(1);
   await expect(current.locator('.book')).toHaveAccessibleName(/Страница 2 из 25/);
   const strip = current.locator('.issueProgress');

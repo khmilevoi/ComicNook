@@ -26,6 +26,7 @@ async function settingsSnapshot(dialog, name, bottom = false) {
 async function expectPage(page) {
   await expect(page.getByRole('img', { name: 'Орбита · Страница 4' })).toBeVisible();
   await page.locator('#pageImage').evaluate((image) => image.decode());
+  await expect(page.locator('#paper')).not.toHaveClass(/\bloading\b/);
   await expect(page.locator('#folio')).toHaveText('4 / 8');
 }
 

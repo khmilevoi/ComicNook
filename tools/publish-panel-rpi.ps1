@@ -2,7 +2,7 @@
 # Build the Panel release bundle. -Stage copies it to the private Pi source
 # directory, without changing containers, the library or any credentials.
 [CmdletBinding()]
-param([switch]$Stage)
+param([switch]$Stage, [string]$LibraryProfile, [switch]$NoLibraryProfile)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -27,14 +27,23 @@ try {
       !$config.Contains('expose = "private"') -or $config.Contains('hostname =')) {
     throw 'Unexpected rpi destination or exposure'
   }
-  node build.mjs
-  # Never capture untracked content, the local Git history, or secrets.
-  # Use a fresh, standalone snapshot for each release.
-  $nonce = [guid]::NewGuid().ToString('N')
   $stageRoot = Join-Path $project '.panel-stage'
   if ((Get-Item -LiteralPath $stageRoot -Force -ErrorAction SilentlyContinue).LinkType) {
     throw 'Unexpected staging symlink'
   }
+  if ($NoLibraryProfile) {
+    if ($PSBoundParameters.ContainsKey('LibraryProfile')) { throw 'Choose only one library profile option' }
+    node build.mjs
+  } else {
+    if (!$PSBoundParameters.ContainsKey('LibraryProfile')) {
+      $LibraryProfile = Join-Path $stageRoot 'library-profile'
+    }
+    if (!$LibraryProfile) { throw 'Missing library profile directory' }
+    node build.mjs --profile $LibraryProfile
+  }
+  # Never capture untracked content, the local Git history, or secrets.
+  # Use a fresh, standalone snapshot for each release.
+  $nonce = [guid]::NewGuid().ToString('N')
   $repo = Join-Path $stageRoot "rpi-release-$nonce"
   New-Item -ItemType Directory -Path $repo | Out-Null
   git -C $repo init --quiet -b main

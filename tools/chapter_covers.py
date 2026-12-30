@@ -4,10 +4,9 @@ The default stages and verifies a temporary preview. --publish installs a new
 directory only if absent. Existing sets must already match byte for byte.
 """
 import argparse
-import ast
 import hashlib
 import json
-import re
+import library_profile
 import shlex
 import subprocess
 
@@ -15,16 +14,13 @@ import publish_library as panel
 
 
 def request(publish):
-    root = panel.STAGE.parent
+    groups = library_profile.read(panel.STAGE)["extraChapters"]
+    covers = library_profile.read(panel.STAGE, "imports.json").get("chapterCovers", {})
     data = (panel.STAGE / "library/index.json").read_bytes()
     books = {r["id"]: r for r in json.loads(data)}
-    # Read data literals only. Never run JS or send script text to the board.
-    source = (root / "src/extra-chapters.js").read_text(encoding="utf-8")
-    source = re.sub(r"(?m)^[ \t]*//.*$", "", source).strip()
-    tree = ast.parse(source.removeprefix("export const extraChapters = ").removesuffix(";"), mode="eval")
-    groups = ast.literal_eval(tree)
-    if not groups or len(tree.body.keys) != len(groups):
-        raise ValueError("Missing or repeated book ID")
+    if not groups or not isinstance(covers, dict):
+        raise ValueError("Missing chapters or invalid cover options")
+    known = set()
     for key, entries in groups.items():
         book = books[key]
         seen, last = set(), 0
@@ -34,8 +30,20 @@ def request(publish):
                 raise ValueError(f"Bad chapter in {key}: {label}")
             last = end
             seen.add(label)
+            name = f"{key}/{start}"
+            known.add(name)
+            item = covers.get(name, {})
+            source = item.get("source", start)
+            left, top, right, bottom = item.get("crop", [0, 0, 1, 1])
+            if not (set(item) <= {"source", "crop"} and type(source) is int
+                    and 1 <= source <= book["pages"] and 0 <= left < right <= 1
+                    and 0 <= top < bottom <= 1):
+                raise ValueError(f"Bad cover for {name}")
         print(key, book["title"], len(entries), flush=True)
-    return {"catalog": hashlib.sha256(data).hexdigest(), "groups": groups, "publish": publish}
+    if not set(covers) <= known:
+        raise ValueError("Unknown chapter cover")
+    return {"catalog": hashlib.sha256(data).hexdigest(), "groups": groups,
+            "covers": covers, "publish": publish}
 
 
 REMOTE = panel.GUARDS + r"""
@@ -61,8 +69,9 @@ with tempfile.TemporaryDirectory(prefix='.chapter-check-',dir=root) as tmp:
         require(re.fullmatch('[a-z0-9-]+',key) and key in books, 'Unknown edition')
         for page,label,end in rows:
             require(type(page) is int and 1<=page<=end<=books[key], 'Bad page')
-            # Fan of a Fan starts directly with comic panels. Use the Robbie Reyes variant.
-            source = 122 if (key,page)==('ghost-racers',97) else page
+            options = job['covers'].get(f'{key}/{page}',{})
+            source = options.get('source',page)
+            require(type(source) is int and 1<=source<=books[key], 'Bad cover source')
             path = library/key/(str(source)+'.jpg')
             require(path.resolve()==path and path.is_file(), 'Invalid source')
             name = key+'-'+str(page)+'.jpg'
@@ -72,10 +81,10 @@ with tempfile.TemporaryDirectory(prefix='.chapter-check-',dir=root) as tmp:
                 original.draft('RGB',(800,1120))
                 im = ImageOps.exif_transpose(original).convert('RGB')
             w,h = im.size
-            if (key,page)==('avengers-world',332):  # omit the previous issue recap
-                im = im.crop((0,int(.146*h),w,h))
-            if (key,page)==('marvel-1872',92):  # Red Wolf title panel only
-                im = im.crop((int(.05*w),int(.485*h),int(.53*w),int(.943*h)))
+            if 'crop' in options:
+                l,t,r,b = options['crop']
+                require(0<=l<r<=1 and 0<=t<b<=1, 'Bad cover crop')
+                im = im.crop((int(l*w),int(t*h),int(r*w),int(b*h)))
             cover = im.resize((350,round(350*im.height/im.width)),Image.Resampling.LANCZOS)
             cover.info.clear()
             with (stage/name).open('xb') as f:

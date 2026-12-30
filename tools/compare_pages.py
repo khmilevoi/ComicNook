@@ -1,4 +1,4 @@
-"""Refresh src/page-matches.json: python -B tools/compare_pages.py
+"""Refresh page-matches.json in the local library profile: python -B tools/compare_pages.py
 
 Run the reader's chapter logic locally with Node. Send the comparison code and
 ranges to the trusted Pi over stdin. The worker only reads catalogued JPEGs.
@@ -6,6 +6,7 @@ A visual pair is a conservative reuse hint, never a claim of file equality.
 """
 import inspect
 import json
+import library_profile
 from pathlib import Path
 import subprocess
 
@@ -118,9 +119,7 @@ def compare(job):
             return ranked[0][1]
         return None
 
-    # These two pages differ in lettering/print and the closing logo respectively.
-    blocked = {'new-avengers-vol-1/29', 'hickman-avengers-1/98',
-               'new-avengers-vol-1/136', 'hickman-avengers-1/249'}
+    blocked = set(job['blocked'])
     visual = []
     seen = set()
     for pos, (left, right) in enumerate(job['ranges'], 1):
@@ -164,17 +163,27 @@ def compare(job):
 
 def main():
     root = Path(__file__).resolve().parents[1]
-    job = json.loads(subprocess.check_output(['node', 'tools/compare_ranges.mjs'], cwd=root))
+    stage = root / '.panel-stage'
+    profile = library_profile.directory(stage)
+
+    def request():
+        config = library_profile.read(stage, 'imports.json')
+        blocked = config.get('blockedMatches', [])
+        if not isinstance(blocked, list) or not all(isinstance(k, str) for k in blocked):
+            raise ValueError('Invalid blockedMatches')
+        args = ['node', 'tools/compare_ranges.mjs', str(profile)]
+        return dict(json.loads(subprocess.check_output(args, cwd=root)), blocked=blocked)
+
+    job = request()
     program = 'import json\nfrom pathlib import Path\n' + inspect.getsource(compare)
     program += '\ncompare(' + repr(job) + ')\n'
     ssh = ['ssh', '-4', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
            '-o', 'UpdateHostKeys=no', '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=20',
            'panelhost.local', 'nice -n 19 python3 -B -u -']
     result = json.loads(subprocess.check_output(ssh, input=program.encode()))
-    if result['catalog'] != job['catalog'] or job != json.loads(
-            subprocess.check_output(['node', 'tools/compare_ranges.mjs'], cwd=root)):
+    if result['catalog'] != job['catalog'] or job != request():
         raise ValueError('Catalog or chapter ranges changed')
-    output = root / 'src/page-matches.json'
+    output = profile / 'page-matches.json'
     if output.is_symlink() or output.parent.resolve() != output.parent:
         raise ValueError('Unexpected output path')
     output.write_text(json.dumps(result, separators=(',', ':')) + '\n', encoding='utf-8', newline='\n')

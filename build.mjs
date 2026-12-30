@@ -1,3 +1,4 @@
+import { readMaps, readProfile } from './tools/library-profile.mjs';
 import { build } from 'vite';
 import { basename, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -5,13 +6,13 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { Resvg } from '@resvg/resvg-js';
 
-export async function buildPanel() {
+export async function buildPanel(directory) {
   const read = (file) => readFileSync('src/' + file, 'utf8');
   const source = read('index.html');
-  const map = JSON.parse(read('page-matches.json'));
-  if (!/^[0-9a-f]{64}$/.test(map.catalog) || ![map.exact, map.visual].every(Array.isArray))
-    throw new Error('Invalid offline page map');
-  const sizes = JSON.parse(read('page-sizes.json'));
+  const profile = readProfile(directory);
+  const {map,sizes} = readMaps(directory);
+  const json = value => JSON.stringify(value).replaceAll('<', '\\u003c');
+  const covers = json(profile.coverPages || {});
   const manifest = read('manifest.webmanifest');
   const assets = new Map([['manifest.webmanifest', manifest]]);
   // Use the site's existing two-panel mark, leaving a safe zone for Android launchers.
@@ -30,6 +31,7 @@ export async function buildPanel() {
 
   const replacements = new Map([
     ['analysis.js', ['/* DETECTORS */', read('panels.js') + '\n;\n' + read('dialogues.js')]],
+    ['profile.js', ['/* LIBRARY_PROFILE */{}', "JSON.parse(document.getElementById('libraryProfile').textContent)"]],
     ['matches.js', ['/* MATCH_DATA */null', '__PANEL_MATCHES__']],
     ['retry.js', ['/* PAGE_SIZES */null', '__PANEL_SIZES__']],
     ['downloads.js', ['__PANEL_HTTPS_URL__', 'https://panel.lan.example.com/']],
@@ -49,7 +51,10 @@ export async function buildPanel() {
           enforce: 'pre',
           transform(code, id) {
             const pair = replacements.get(basename(id));
-            if (!pair) return;
+            if (['offline.js','sw.js'].includes(basename(id))) {
+              code = code.replace('/* COVER_PAGES */{}', () => covers);
+            }
+            if (!pair) return code;
             const [marker, data] = pair;
             if (!code.includes(marker)) throw Error('Missing marker in ' + id + ': ' + marker);
             return code.replaceAll(marker, () => data);
@@ -69,8 +74,8 @@ export async function buildPanel() {
       throw Error('Unexpected bundle output: ' + entry);
     // Keep the large tables byte-identical across the two bundles.
     return output[0].code
-      .replace('__PANEL_MATCHES__', () => JSON.stringify(map).replaceAll('<', '\\u003c'))
-      .replace('__PANEL_SIZES__', () => JSON.stringify(sizes).replaceAll('<', '\\u003c'));
+      .replace('__PANEL_MATCHES__', () => json(map))
+      .replace('__PANEL_SIZES__', () => json(sizes));
   }
 
   function inject(html, tag, marker, content) {
@@ -118,7 +123,9 @@ export async function buildPanel() {
 
   const app = await bundle('main.ts');
   const worker = await bundle('worker.ts');
-  const html = inject(styled, 'script', '/* APP */', app.replace(/<\/script/gi, '<\\/script'));
+  const configured = styled.replace('id="libraryProfile">{}</script>', () =>
+    'id="libraryProfile">' + json(profile) + '</script>');
+  const html = inject(configured, 'script', '/* APP */', app.replace(/<\/script/gi, '<\\/script'));
   mkdirSync('public', { recursive: true });
   const shell = `${html}\n<!-- Font licenses\n${licenses.join('\n')}\n-->\n`;
   const hash = createHash('sha256').update(shell).update(worker);
@@ -133,4 +140,10 @@ export async function buildPanel() {
   writeFileSync('public/sw.js', builtWorker);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await buildPanel();
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const [, , option, directory] = process.argv;
+  if (option && (option !== '--profile' || !directory || process.argv.length !== 4)) {
+    throw Error('node build.mjs [--profile <directory>]');
+  }
+  await buildPanel(directory);
+}

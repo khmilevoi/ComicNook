@@ -37,12 +37,15 @@ export function bytes(n: number): string {
   return size + ' ' + ['Б', 'КиБ', 'МиБ', 'ГиБ'][unit];
 }
 
-export function statusLine(item: Download, translation?: string): string {
+export function statusLine(item: Download, translation?: string, serverReady?: number): string {
   const prefix = item.smart ? 'Авто · ' : item.arc ? 'Арка · ' : '';
   const pages = item.status === 'ready' ? item.total : item.done + ' из ' + item.total;
   const parts = [prefix + statusNames[item.status], pages + ' стр.', bytes(item.bytes)];
   if (item.reused) parts.push('Общих стр. ' + item.reused);
-  if (item.ru) parts.push('RU ' + item.ru + '/' + item.total);
+  if (serverReady !== undefined && item.ru < item.done) {
+    parts.push('На устройстве RU ' + item.ru + '/' + item.total);
+    parts.push('На плате RU ' + serverReady + '/' + item.total);
+  } else if (item.ru) parts.push('RU ' + item.ru + '/' + item.total);
   let text = parts.join(' · ');
   if (item.error) text += ' — ' + item.error;
   if (item.ru < item.done && translation) text += ' · ' + translation;

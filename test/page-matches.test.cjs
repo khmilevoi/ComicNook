@@ -33,20 +33,32 @@ test('ambiguous and out-of-bounds aliases disable new reuse',async () => {
   }
 });
 
-test('the deployed map includes the reviewed New Avengers pair and excludes differing pages',() => {
-  const map = require('../src/page-matches.json');
-  const keys = [...map.exact,...map.visual].flat();
-  assert.equal(new Set(keys).size,keys.length);
-  const avengers = 'new-avengers-vol-1/';
-  const hickman = 'hickman-avengers-1/';
-  const checked = map.visual.filter(group => group.some(k => k.startsWith(avengers)) &&
-    group.some(k => k.startsWith(hickman)));
-  assert.equal(checked.length,123);
-  assert.ok(checked.some(group => group.includes(avengers+'60') && group.includes(hickman+'129')));
-  for (const id of [avengers+'29',hickman+'98',avengers+'136',hickman+'249',avengers+'53',hickman+'122']) {
-    assert.ok(!keys.includes(id),id);
+test('the public build contains no local maps, annotations or library profile', () => {
+  const read = file => readFileSync(join(__dirname,'..','public',file),'utf8');
+  const html = read('index.html');
+  assert.match(html,/id="libraryProfile">{}<\/script>/);
+  for (const output of [html,read('sw.js')]) {
+    assert.ok(output.includes(JSON.stringify({catalog:'',exact:[],visual:[]})));
+    assert.ok(!output.includes('/* MATCH_DATA */'));
   }
-  const html = readFileSync(join(__dirname,'..','public','index.html'),'utf8');
-  assert.ok(html.includes(JSON.stringify(map)));
-  assert.ok(!html.includes('/* MATCH_DATA */'));
+});
+
+test('maps and sizes are optional and must match the selected catalog', t => {
+  const {readMaps,readProfile} = require('../tools/library-profile.mjs');
+  const {mkdtempSync,writeFileSync,rmSync} = require('node:fs');
+  const dir = mkdtempSync(join(require('node:os').tmpdir(),'panel-map-'));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const save = (name,value) => writeFileSync(join(dir,name+'.json'),JSON.stringify(value));
+  assert.deepEqual(readProfile(),{});
+  assert.throws(() => readProfile(dir),{code:'ENOENT'});
+  save('profile',{coverPages:{sample:-1}});
+  assert.throws(() => readProfile(dir));
+  save('profile',{coverPages:{sample:2}});
+  assert.deepEqual(readProfile(dir).coverPages,{sample:2});
+  const sizes = {catalog:data.catalog,sizes:{first:[5,6]}};
+  save('page-matches',data);
+  save('page-sizes',sizes);
+  assert.deepEqual(readMaps(dir),{map:data,sizes});
+  save('page-sizes',{...sizes,catalog:'0'.repeat(64)});
+  assert.throws(() => readMaps(dir),/Invalid offline page map/);
 });

@@ -15,6 +15,10 @@ import requests
 class WorkerError(Exception):
     """Only these fixed codes may cross the process boundary."""
 
+    def __init__(self, code, reason=None):
+        super().__init__(code)
+        self.reason = reason or code
+
 
 def atomic_write(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -59,22 +63,23 @@ def request_translation(body, key):
             )
         except requests.RequestException:
             # A timeout may happen after billing. Don't blindly repeat a paid request.
-            raise WorkerError("unavailable") from None
+            raise WorkerError("unavailable", "network") from None
         code = response.status_code
         if code == 200:
             try:
                 return [item["text"] for item in response.json()["translations"]]
             except (KeyError, ValueError, TypeError):
-                raise WorkerError("unavailable") from None
+                raise WorkerError("unavailable", "bad_response") from None
         if code in (401, 403):
             raise WorkerError("auth")
         if code == 456:
             raise WorkerError("quota")
+        reason = "rate_limit" if code == 429 else "temporary" if 500 <= code < 600 else None
         if code not in (429, 529, 500, 503, 504) or attempt == 2:
-            raise WorkerError("unavailable")
+            raise WorkerError("unavailable", reason)
         delay = response.headers.get("Retry-After")
         if delay and (not delay.isdecimal() or int(delay) > 10):
-            raise WorkerError("unavailable")
+            raise WorkerError("unavailable", reason)
         time.sleep(int(delay) if delay else 2**attempt + random.random())
 
 
@@ -91,7 +96,7 @@ def translate(texts, key, cache, context=None):
             values = request_translation(body, key)
         if (not isinstance(values, list) or len(values) != len(batch)
                 or not all(isinstance(s, str) and s.strip() for s in values)):
-            raise WorkerError("unavailable")
+            raise WorkerError("unavailable", "bad_response")
         if not path.exists():
             atomic_write(path, json.dumps(values, ensure_ascii=False).encode())
         result.extend(values)
@@ -283,7 +288,7 @@ def main():
         action = detect if mode in ("--dialogues", "--refine-dialogues") else process
         action(Path(sys.argv[-2]), Path(sys.argv[-1]), mode in ("--refine", "--refine-dialogues"))
     except WorkerError as exc:
-        print(str(exc), file=sys.stderr)
+        print(exc.reason, file=sys.stderr)
         return 1
     except Exception:
         # Never pass remote responses, OCR text, paths or credentials to clients.

@@ -73,7 +73,7 @@ def box(values):
 
 
 def frames(rows):
-    check(isinstance(rows, list) and 1 <= len(rows) <= 128, 'Число кадров')
+    check(isinstance(rows, list) and len(rows) <= 128, 'Число кадров')
     for row in rows:
         left, top, right, bottom = box(row)
         if len(row) == 4:
@@ -84,6 +84,12 @@ def frames(rows):
         check(sum(x*v - y*u for (x, y), (u, v) in zip(points, points[1:] + points[:1])),
               'Нулевая площадь контура')
     return rows
+
+
+def options(values):
+    check(isinstance(values, dict) and set(values) <= {'cover', 'ordered', 'editorial'} and
+          all(type(v) is bool for v in values.values()), 'Параметры разметки')
+    return values
 
 
 def region(row):
@@ -122,6 +128,9 @@ def prepare(document, images):
         item = dict(source=sha(entry['sha256']))
         if 'frames' in entry:
             item['frames'] = frames(entry['frames'])
+        if 'options' in entry:
+            check('frames' in entry, 'Параметры требуют поля frames')
+            item['options'] = options(entry['options'])
         if 'captions' in entry:
             check('text' not in entry and isinstance(entry['captions'], list), 'Поле captions')
             text = []
@@ -133,6 +142,7 @@ def prepare(document, images):
         else:
             text = entry.get('text', [])
         check(isinstance(text, list) and len(text) <= 512, 'Число подписей')
+        check(entry.get('frames') != [] or not text, 'Обзор без остановок не содержит текста')
         if 'captions' in entry or 'text' in entry:
             item['dialogues'] = [dialogue(row) for row in text]
         if n in images:
@@ -186,8 +196,9 @@ def layout(data, count):
     result = {}
     for key, item in pages.items():
         check(key == str(int(key)) and 1 <= int(key) <= count, 'Страница вне каталога')
-        check(set(item) <= {'source', 'revision', 'frames', 'dialogues'} and
+        check(set(item) <= {'source', 'revision', 'frames', 'dialogues', 'options'} and
               ('revision' in item or 'frames' in item), f'Нет кадра или перевода страницы {key}')
+        check('options' not in item or 'frames' in item, 'Параметры требуют поля frames')
         sha(item['source'])
         if 'revision' in item:
             sha(item['revision'])
@@ -195,7 +206,10 @@ def layout(data, count):
         check(isinstance(boxes, list) and len(boxes) <= 512, 'Число подписей')
         text = [text_row(b) for b in boxes]
         if 'frames' in item:
+            check(item['frames'] or not text, 'Обзор без остановок не содержит текста')
             result[key] = [item['source'], frames(item['frames']), text]
+            if flags := options(item.get('options', {})):
+                result[key].append(flags)
     return dict(version=1, id=data['id'], count=count, pages=result)
 
 

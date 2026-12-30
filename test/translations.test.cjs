@@ -241,6 +241,31 @@ test('smart reservation queues only missing RU pages while the original is still
   assert.equal(requests.length,1);
 });
 
+test('Smart ждёт карту, не заказывает редакционные страницы и возобновляется с пустой картой',async()=>{
+  const {api,item,posts,data}=library();
+  item.smart=true;
+  data.pending=[];
+  const pending=Promise.withResolvers(), started=Promise.withResolvers();
+  api.setSmartLayout(id=>{
+    assert.equal(id,item.bookId);
+    started.resolve();
+    return pending.promise;
+  });
+  const submit=()=>api.smart(item,null,()=>true);
+  const first=submit();
+  await started.promise;
+  assert.deepEqual(posts,[]);
+  pending.resolve();
+  await first;
+  assert.deepEqual(posts,[]);
+  api.setSmartLayout(async()=>n=>n===2);
+  await submit();
+  assert.deepEqual(posts,[{id:'book',pages:[3],intent:'smart'}]);
+  api.setSmartLayout(async()=>()=>false);
+  await submit();
+  assert.deepEqual(posts[1],{id:'book',pages:[2],intent:'smart'});
+});
+
 test('smart work skips disabled servers, pinned arcs and hidden, cancelled or removed ranges',async () => {
   for (const reason of ['disabled','pinned','cancelled','removed','paused','hidden']) {
     const {api,env,item,posts} = library();
@@ -311,6 +336,91 @@ test('a smart download reports failed translations while later pages are queued 
   assert.equal(api.status(item.id),'Ошибка перевода на стр. 1, 2, 3 и ещё 195');
   assert.deepEqual(posts,[]);
 
+});
+
+test('Ошибки на страницах 42 и 192 из 198 не задерживают остальные переводы',async()=>{
+  const {api,env,item,data,posts,store,saved,requests} = library();
+  Object.assign(item,{last:198,total:198,done:100,status:'downloading',smart:true,issueId:'1'});
+  env.PanelSmart = {windowIds:()=>new Set(['1'])};
+  store.has = (_,n)=>n<=item.done;
+  const snapshot = store.snapshot;
+  store.snapshot = ()=>({...snapshot(),active:item.status==='downloading' ? item.id : null});
+  const ready = Array.from({length:198},(_,i)=>i+1).filter(n=>n!==42 && n!==192);
+  Object.assign(data,{ready,pending:[],failed:[192,42],failureReasons:{42:'unavailable',192:'network'}});
+  assert.equal(await api.sync(),60000);
+  assert.deepEqual(api.details(item.id),{
+    ready:196,page:42,text:'Ошибка перевода на стр. 42 · Стр. 42 — Сервис перевода недоступен'
+  });
+  item.done = 198;
+  item.status = 'ready';
+  assert.equal(requests.length,1);
+  assert.equal(saved.size,0);
+  assert.match(api.status(item.id),/42, 192.*192 — Сбой связи/);
+  assert.equal(await api.sync(),60000);
+  assert.deepEqual([...saved],ready);
+  assert.equal(item.ru,196);
+  assert.equal(api.details(item.id).page,42);
+  data.ready.push(42);
+  data.failed=[192];
+  data.failureReasons={192:'НЕ ПОКАЗЫВАТЬ'};
+  await api.sync();
+  assert.deepEqual(api.details(item.id),{ready:197,page:192,text:'Ошибка перевода на стр. 192'});
+  assert.equal(requests.filter(path=>path.endsWith('.jpg')).length,197);
+  assert.deepEqual(posts,[]);
+});
+
+test('Недоступный и повреждённый JPEG пропускаются, остальные сохраняются без платных повторов',async()=>{
+  const {create:offline,decodePage} = require('../src/offline.js');
+  const state = {items:[],sizes:new Map()}, calls = [];
+  const store = offline({
+    start:async()=>async change=>{
+      change?.(state,{put(){}});
+      return structuredClone(state);
+    },
+    load:async()=>new Blob(['original']),
+    decode:(response,n)=>n===9 ? decodePage(response,n) : response.blob()
+  });
+  // Реальный декодер проверяет тип данных ещё до обращения к браузерному кодеку.
+  const first = 8, last = 11;
+  const item = {id:'partial',bookId:'book',first,last,title:'Book'};
+  await store.download(item);
+  const api = create(store,{navigator:{onLine:true},dispatchEvent(){},async fetch(url,options){
+    calls.push(url);
+    assert.equal(options.method,undefined);
+    if (url.includes('?ids=')) {
+      return Response.json({book:{ready:[1,8,9,10,10],pending:[],failed:[11,20]}});
+    }
+    if (url.endsWith('8.jpg')) return new Response(null,{status:404});
+    if (url.endsWith('9.jpg')) return new Response('invalid');
+    return new Response('ok');
+  }});
+  assert.equal(await api.sync(),60000);
+  assert.deepEqual(calls,['/api/translation?ids=book','/api/translation/book/8.jpg',
+    '/api/translation/book/9.jpg','/api/translation/book/10.jpg']);
+  assert.equal(store.translated('book',10),true);
+  assert.deepEqual(api.details('partial'),{page:11,ready:3,
+    text:'Ошибка перевода на стр. 11 · Не удалось скачать перевод стр. 8, 9'});
+});
+
+test('Сетевой сбой и отказ хранилища останавливают партию и сохраняют сообщение о failed',async()=>{
+  for (const storage of [true,false]) {
+    const {api,env,store,item,data,posts,requests} = library();
+    data.ready = [1,2,3];
+    data.pending = [];
+    if (storage) store.storeTranslation = async()=>{ throw new DOMException('quota','QuotaExceededError'); };
+    else {
+      const fetch = env.fetch;
+      env.fetch=async (url,options)=>{
+        if (url.endsWith('.jpg')) { requests.push(url); throw TypeError('network'); }
+        return fetch(url,options);
+      };
+    }
+    assert.equal(await api.sync(),60000);
+    assert.equal(api.status(item.id),'Ошибка перевода на стр. 4 · '+
+      (storage ? 'Не удалось сохранить перевод' : 'Перевод недоступен'));
+    assert.deepEqual(requests,['/api/translation?ids=book','/api/translation/book/1.jpg','/api/translation/book/2.jpg']);
+    assert.deepEqual(posts,[]);
+  }
 });
 
 test('translation errors exclude saved pages, duplicates and other download ranges',async()=>{

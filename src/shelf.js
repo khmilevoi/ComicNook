@@ -1,3 +1,4 @@
+import { volumeGroups } from './profile.js';
 import { $, $$, make } from './dom.js';
 import { artwork, group, localTab, options, persist, render, russian, series, state } from './app.js';
 import { arcTree } from './arcs.js';
@@ -84,7 +85,7 @@ function volumeSummary(book,volume) {
 function showResume(book) {
   const chapter = chaptersByBook.get(book.id)?.find(({source}) =>
     book.page >= source.page && book.page <= source.last);
-  const number = /^(?:hickman-avengers-|new-avengers-vol-)(\d+)$/.exec(book.id)?.[1];
+  const number = (volumeGroups.find(ids => ids.includes(book.id)) || []).indexOf(book.id) + 1;
   const title = chapter?.issue.title || (number ? mediaType(book.id) : book.title);
   const label = number && chapter ? 'Том ' + number : 'Продолжить';
   const position = 'Стр. ' + book.page + ' из ' + book.pages;
@@ -130,7 +131,9 @@ function searchMatcher(query) {
     const number = issueNumber(issue);
     if (!numbers.every((expected) => number === expected)) return false;
     if (numbers.length && !terms.length) return true;
-    const aliases = russian.filter(([re]) => re.test(issue.title)).map(([, word]) => word);
+    const title = issue.title.toLowerCase();
+    const aliases = russian.filter(([name,,prefix]) => prefix ?
+      title.startsWith(name.toLowerCase()) : title.includes(name.toLowerCase())).map(([,word]) => word);
     const fields = [
       issue.title,
       issue.chapter,

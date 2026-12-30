@@ -39,20 +39,38 @@ function arcOptions(key,title,books,active,previous) {
   dialog.showModal();
 }
 
-function arcProgress(books,continueReading = false) {
+function arcProgress(books,continueReading = false,queue) {
   const progress = make('span','arcProgress');
-  const total = books.length;
-  if (!total) return progress;
+  if (!books.length) return progress;
   const read = books.filter(window.smartIsRead).length;
-  const percent = read === total ? 100 : Math.min(99,Math.round(read * 100 / total));
-  const count = read + ' из ' + total;
+  const complete = read === books.length;
+  const issue = queue?.books[queue.cursor];
+  const copy = issue && bestCopy(issue.id);
+  const pages = copy ? copy.last - copy.page + 1 : 0;
+  // An unvisited issue also starts at offset 1. Only a saved bookmark counts.
+  const page = pages && queue.bookmarked && !window.smartIsRead(issue) ? queue.offset : 0;
+  const byPage = books.length === 1 && pages > 0;
+  let total = books.length;
+  let value = read;
+  let count = read + ' из ' + total;
+  if (byPage) {
+    total = pages;
+    value = complete ? pages : page;
+    count = value + ' из ' + pages + ' стр.';
+  } else if (page) {
+    // Keep the same weight for every issue, including ones unavailable locally.
+    value += page / pages;
+    if (!read) count = 'Выпуск ' + (queue.cursor + 1) + ' из ' + total;
+  }
+  const rounded = Math.round(value * 100 / total);
+  const percent = complete ? 100 : Math.min(99,Math.max(value > 0 ? 1 : 0,rounded));
   const bar = make('progress');
   bar.max = total;
-  bar.value = read;
-  bar.setAttribute('aria-label','Прочитано выпусков');
-  bar.setAttribute('aria-valuetext',count);
+  bar.value = value;
+  bar.setAttribute('aria-label',byPage ? 'Прочитано страниц' : 'Прогресс чтения арки');
+  bar.setAttribute('aria-valuetext',page ? count + ' · ' + percent + '%' : count);
   const label = make('small','',count + ' · ' + percent + '%' + (continueReading ? ' · Продолжить' : ''));
-  if (read === total) label.prepend(icon('done'));
+  if (complete) label.prepend(icon('done'));
   progress.append(bar,label);
   return progress;
 }
@@ -70,9 +88,10 @@ function renderActiveArcs(queues,filtered) {
     const resume = make('button','arcResume');
     resume.append(copy ? shelfArt(issue,copy) : artwork(issue));
     const info = make('span','arcInfo');
-    const page = offset > 1 ? ' · Стр. ' + offset : '';
+    const showPage = offset > 1 && (books.length > 1 || window.smartIsRead(issue));
+    const page = showPage ? ' · Стр. ' + offset : '';
     info.append(make('strong','',title),make('span','',done ? 'Завершено' : issue.title + page));
-    info.append(arcProgress(books,!done));
+    info.append(arcProgress(books,!done,queue));
     resume.append(info);
     resume.onclick = () => PanelArcs.resume(key);
     resume.disabled = done;
@@ -131,7 +150,7 @@ function navigate(id,flat = false,back = false) {
   window.scrollTo(0,0);
 }
 
-function arcCard(node) {
+function arcCard(node,queues) {
   const article = make('article','arcCard');
   const button = make('button','book');
   button.dataset.arc = node.id;
@@ -144,7 +163,8 @@ function arcCard(node) {
   const info = make('span','caption');
   if (node.editions) info.append(make('small','arcFormat',
     node.readingKey === invisibles.collected ? 'Том 1 · Deluxe Edition' : 'Том 1 · Отдельные выпуски'));
-  const progress = arcProgress(node.books);
+  const active = queues.find(queue => queue.key === (node.readingKey || node.id));
+  const progress = arcProgress(node.books,false,active);
   button.setAttribute('aria-description',progress.textContent);
   info.prepend(make('h3','',node.title));
   info.append(progress);
@@ -216,10 +236,10 @@ function arcHeader(host,path,queues,showModes) {
   const info = make('div','arcDetail');
   const title = make('h2','',node.title);
   title.tabIndex = -1;
-  info.append(title,arcProgress(node.books));
-  const actions = make('div','arcActions');
   const key = node.readingKey || node.id;
   const active = queues.find(queue => queue.key === key);
+  info.append(title,arcProgress(node.books,false,active));
+  const actions = make('div','arcActions');
   if (active && !active.done) {
     const resume = make('button','arcStart','Продолжить');
     resume.prepend(icon('pages'));
@@ -307,9 +327,10 @@ function renderArcs(source,name,query,group,savedOnly) {
     folders.sort((a,b) => recent(b)-recent(a));
   }
   if (state.order === 'new') folders.reverse();
-  const cards = folders.map(arcCard);
+  const card = folder => arcCard(folder,queues);
+  const cards = folders.map(card);
   if (node.related?.length) {
-    cards.push(make('h3','arcDivider','Читать отдельно'),...node.related.map(arcCard));
+    cards.push(make('h3','arcDivider','Читать отдельно'),...node.related.map(card));
   }
   return {books:[],cards,count:atRoot ? folders.length : node.books.length};
 }

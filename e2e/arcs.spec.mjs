@@ -274,4 +274,40 @@ test('Старт самостоятельной арки открывает пе
   await expect(button(page.locator('#arcView'), 'Продолжить')).toBeVisible();
   await button(page, 'На плате').click();
   await expect(page.locator('#activeArcs')).toContainText('Transmetropolitan');
+  await expect(page.locator('#activeArcs .arcProgress')).toHaveText(
+    'Выпуск 1 из 2 · 17% · Продолжить',
+  );
+});
+
+test('Арка из одного выпуска показывает прочитанные страницы и открывает закладку', async ({
+  page,
+}) => {
+  const title = 'Wolverine · Weapon X';
+  const card = button(page.locator('#shelf'), title);
+  const nav = page.locator('#arcView');
+  const image = page.locator('#pageImage');
+  await card.click();
+  await button(nav, 'Начать арку').click();
+  const dialog = page.getByRole('dialog', { name: title });
+  await dialog.getByRole('button', { name: /По пять/ }).click();
+  await expect(page).toHaveURL('/#read/wolverine-weapon-x-gallery/1');
+  await expect(image).toHaveJSProperty('naturalWidth', 320);
+  await button(page, 'Вперёд на страницу').click();
+  await expect(page).toHaveURL('/#read/wolverine-weapon-x-gallery/2');
+  await expect(image).toHaveJSProperty('naturalWidth', 320);
+  await button(page, 'В библиотеку').click();
+
+  const progress = '2 из 3 стр. · 67%';
+  await expect(nav.locator('.arcProgress')).toHaveText(progress);
+  await button(nav, 'Назад').click();
+  await expect(card.locator('.arcProgress')).toHaveText(progress);
+  await button(page, 'На плате').click();
+  const active = page.locator('#activeArcs .arcResume');
+  await expect(active.locator('.arcProgress')).toHaveText(progress + ' · Продолжить');
+  await expect(active.locator('progress')).toHaveJSProperty('max', 3);
+  await expect(active.locator('progress')).toHaveJSProperty('value', 2);
+  await active.click();
+  await expect(page).toHaveURL('/#read/wolverine-weapon-x-gallery/2');
+  await expect(image).toHaveJSProperty('naturalWidth', 320);
+  await expect(image).toHaveAttribute('alt', title + ' · Страница 2');
 });

@@ -127,14 +127,20 @@ python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r translation/requirements-test.txt
 ```
 
-Install stable Google Chrome for Background Fetch tests, then run
+Для проверки Background Fetch установите стабильную версию Google Chrome.
+Для браузерных тестов установите Chromium.
 
 ```sh
 pnpm exec playwright install chromium --only-shell
-pnpm check:all
-pnpm test:e2e
 ```
 
-`check:all` runs linting, type and formatting checks, the build, Node.js and Python tests, and Playwright. The second browser run checks desktop, portrait and landscape layouts again. Keep the approved screenshots unchanged. Run `pnpm build` before a standalone `pnpm test:node`.
+Для локального исправления достаточно проверить затронутое поведение и смежные случаи.
+Выбирайте профили Chromium (`desktop`, `portrait`, `landscape`) по затронутым экранам
+и ориентациям. Полный повтор `pnpm test:e2e` необязателен. Сохраняйте принятые снимки
+без изменений. Перед отдельным запуском `pnpm test:node` выполните `pnpm build`.
+
+Запускайте полный набор `pnpm check:all` при масштабных изменениях, риске регрессий в нескольких
+подсистемах, неясной области влияния или по прямой просьбе пользователя. Команда запускает
+линтер, проверку типов и оформления, сборку, тесты Node.js, Python и Playwright.
 
 The [browser setup](e2e/README.md), [coverage matrix](TESTING.md) and [detailed operations guide](README.ru.md) are in Russian.

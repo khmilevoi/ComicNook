@@ -13,7 +13,9 @@
 .arcProgress progress{width:100%;min-width:0;height:4px;appearance:none;border:0;border-radius:8px;overflow:hidden;background:var(--rule);margin:5px 0 2px}
 .arcProgress progress::-webkit-progress-bar{background:var(--rule)}
 .arcProgress progress::-webkit-progress-value{background:var(--red)}
+.arcProgress progress:not([value="0"])::-webkit-progress-value{min-width:2px}
 .arcProgress progress::-moz-progress-bar{background:var(--red)}
+.arcProgress progress:not([value="0"])::-moz-progress-bar{min-width:2px}
 .arcSettings{flex-direction:column-reverse;min-width:54px;padding:0 6px;gap:2px;margin-left:10px;border-radius:6px}
 .arcNext{grid-column:1/-1;min-height:44px;margin-top:8px;border-top:1px solid var(--rule);color:var(--red)}
 .arcStart{background:var(--ink);color:var(--paper);font-size:14px;min-height:44px;border-radius:10px;padding:0 15px;margin-top:14px}

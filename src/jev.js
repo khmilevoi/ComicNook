@@ -23,12 +23,16 @@ function createLayoutQueue(env) {
     if (source && source!==book.id) return editorial.prepare(books.get(source));
   }
   function prepare(book,page) {
+    // Читалка вызывает prepare и для страниц с уже сохранёнными кадрами.
+    schedule();
     const direct = editorial.prepare(book);
     // На холодном старте SHA и физическая книга алиаса появляются после чтения IndexedDB.
     const shared = starting ? starting.then(()=>prepareSource(book,page)) : prepareSource(book,page);
     if (direct || shared) return Promise.all([direct,shared]);
   }
-  let timer, deferredToken, running = false, retryAt = 0, unavailable = false, supported = false;
+  // Два фоновых места на сервере. Запрос текущей страницы идёт вне этого пула.
+  const capacity = 2, active = new Set(), deferred = new Set();
+  let timer, retryAt = 0, unavailable = false, supported = false, boosted = 0;
   const online = () => navigator.onLine !== false && !env.PanelDownloads?.offline;
   const allowed = () => online() && !document.hidden && !navigator.connection?.saveData;
   const idOf = t => t.bookId+'/'+t.page;
@@ -149,24 +153,63 @@ function createLayoutQueue(env) {
   }
 
   function schedule() {
-    if (!books.size || !store?.missingPanels || running || timer || !allowed()) return;
-    timer = env.setTimeout(run,Math.max(250,retryAt-Date.now()));
+    if (!books.size || !store?.missingPanels || active.size>=capacity || timer || !allowed()) return;
+    timer = env.setTimeout(run,Math.max(active.size ? 0 : 250,retryAt-Date.now()));
   }
-  async function run() {
+  function readingPriority() {
+    const ranks = new Map();
+    // Как в очереди арок, берём открытую страницу, а не предпросмотр ползунка.
+    const reader = document.getElementById?.('reader');
+    const book = books.get(reader?.dataset?.bookId);
+    const page = Number(reader?.dataset?.page);
+    if (reader?.hidden || !book?.local || !Number.isInteger(page) || page<1) return ranks;
+    for (let n=page+1;n<=Math.min(page+3,book.pages);n++) {
+      const target = store.panelTarget(book.id,n);
+      if (target && !ranks.has(target.token) && eligible(book.id,n)) ranks.set(target.token,n);
+    }
+    return ranks;
+  }
+  function run() {
     timer = undefined;
     if (!allowed()) return;
     if (retryAt>Date.now()) return schedule();
-    const candidates = store.missingPanels().filter(t =>
-      !missingMaps.has(t.bookId) && !rejected.has(t.token) && eligible(t.bookId,t.page) && !pending.has(idOf(t)));
-    const target = candidates.find(t=>t.token!==deferredToken) || candidates[0];
-    if (!target) return;
-    running = true;
     unavailable = false;
+    const ranks = readingPriority();
+    const jobs = [], nearby = [], normal = [], retry = [], selected = new Set();
+    // Меняем только порядок уже скачанных страниц без разметки.
+    for (const target of store.missingPanels()) {
+      if (normal.length>=capacity && nearby.length===ranks.size) break;
+      const {bookId,page,token} = target;
+      const priority = ranks.has(token), key = idOf(target);
+      if ((!priority && normal.length>=capacity) || selected.has(key) || missingMaps.has(bookId) ||
+          rejected.has(token) || active.has(key) || pending.has(key) || !eligible(bookId,page)) continue;
+      selected.add(key);
+      if (deferred.has(token)) retry.push(target);
+      else (priority ? nearby : normal).push(target);
+    }
+    deferred.clear();
+    nearby.sort((a,b)=>ranks.get(a.token)-ranks.get(b.token));
+    while (active.size<capacity) {
+      // Даже при непрерывном чтении оставляем каждый третий запуск общей очереди.
+      const boost = nearby.length && (boosted<2 || !normal.length);
+      const target = boost ? nearby.shift() : normal.shift() || retry.shift();
+      if (!target) break;
+      boosted = boost ? boosted+1 : 0;
+      jobs.push(background(target));
+    }
+    return Promise.all(jobs);
+  }
+  async function background(target) {
+    // Занимаем место ещё до ожидания редакционной карты. Подписки на
+    // хранилище могут разбудить очередь, пока запрос к Jev не начался.
+    const key = idOf(target);
+    active.add(key);
     try {
       const loading = editorial.prepare(books.get(target.bookId));
       if (loading) {
         await loading;
-        if (!allowed() || !eligible(target.bookId,target.page) ||
+        if (!allowed() || retryAt>Date.now() || pending.has(key) || rejected.has(target.token) ||
+            !eligible(target.bookId,target.page) ||
             store.pagePanels(target.bookId,target.page) ||
             store.panelTarget(target.bookId,target.page)?.token!==target.token) return;
       }
@@ -176,9 +219,11 @@ function createLayoutQueue(env) {
         return;
       }
       const result = await request(target);
-      deferredToken = result ? undefined : target.token;
+      if (!result && !rejected.has(target.token)) deferred.add(target.token);
+    } finally {
+      active.delete(key);
+      schedule();
     }
-    finally { running = false; schedule(); }
   }
   function start(catalog) {
     for (const book of catalog) books.set(book.id,book);

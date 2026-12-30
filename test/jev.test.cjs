@@ -48,8 +48,9 @@ async function setup(t,config={}) {
   const catalog=join(dir,'index.json'),db=join(dir,'progress.sqlite'),keyFile=join(dir,'test-key');
   const book=join(dir,'book');
   mkdirSync(book);
-  for (let p=1;p<=4;p++) writeFileSync(join(book,p+'.jpg'),Buffer.concat([jpg,Buffer.from([p])]));
-  writeFileSync(catalog,JSON.stringify([{id:'book',title:'Test',pages:3}]));
+  const pages=config.pages ?? 3;
+  for (let p=1;p<=pages+1;p++) writeFileSync(join(book,p+'.jpg'),Buffer.concat([jpg,Buffer.from([p])]));
+  writeFileSync(catalog,JSON.stringify([{id:'book',title:'Test',pages}]));
   writeFileSync(keyFile,'synthetic-only');
   const calls=[];
   const opts={keyFile,geometry:{prepare:example,apply},...config,
@@ -87,7 +88,7 @@ async function setup(t,config={}) {
     finally {conn.close();}
   }
   const connection=new DatabaseSync(db);
-  const jev=createJev(connection,catalog,()=>new Map([['book',3]]),opts);
+  const jev=createJev(connection,catalog,()=>new Map([['book',pages]]),opts);
   const detailed=(page=1,sha256=digest(page))=>jev.detailed({id:'book',page,sha256});
   function cache(page,version,choice,panels) {
     connection.prepare('INSERT INTO jev_cache(hash,choice,panels) VALUES (?,?,?)')
@@ -388,34 +389,43 @@ test('downloaded JPEG must match before charging or using the cache, aliases sha
   assert.deepEqual(usage(),[246]);
 });
 
-test('background work leaves a reader slot and cached layouts remain available at capacity',async t=>{
-  const block=Promise.withResolvers(),started=Promise.withResolvers(),both=Promise.withResolvers();
-  let reading=false;
-  const {post,calls}=await setup(t,{async reply(input,n){
-    if (n===2) started.resolve();
-    if (n===3) both.resolve();
-    if ((n===2 || (n===3 && reading)) && input.questions.layout) await block.promise;
-    return answer(input,'B');
-  }});
-  const cached={id:'book',page:3},second={id:'book',page:2};
-  assert.equal((await post(cached)).status,200);
-  const first=post(undefined,background);
-  let reader;
-  try {
-    await reached(started,first);
-    const busy=await post(second,background);
-    assert.equal(busy.status,429);
-    assert.equal(busy.headers.get('Retry-After'),'3');
-    reading=true;
-    reader=post(second);
-    await reached(both,reader);
-    assert.equal((await post(cached)).status,200);
-    assert.equal((await post(cached,background)).status,200);
-  } finally { block.resolve(); }
-  assert.equal((await first).status,200);
-  assert.equal((await reader).status,200);
-  assert.equal(calls.length,3);
-});
+for (const readerFirst of [true,false]) {
+  test('two background pages plus a reader, reader starts '+(readerFirst ? 'first' : 'last'),async t=>{
+    const block=Promise.withResolvers();
+    const started=Array.from({length:3},()=>Promise.withResolvers());
+    const {post,calls,usage}=await setup(t,{pages:5,async reply(input,n){
+      if (n>1) {
+        started[n-2]?.resolve();
+        await block.promise;
+      }
+      return answer(input,'B');
+    }});
+    const send=(page,headers)=>post({id:'book',page},headers);
+    assert.equal((await send(4)).status,200);
+    const jobs=[];
+    try {
+      for (const page of readerFirst ? [3,1,2] : [1,2,3]) {
+        if (page===3 && !readerFirst) {
+          const busy=await send(5,background);
+          assert.equal(busy.status,429);
+          assert.equal(busy.headers.get('Retry-After'),'1');
+        }
+        const job=send(page,page===3 ? {} : background);
+        await reached(started[jobs.length],job);
+        jobs.push(job);
+      }
+      assert.deepEqual(usage(),[123+3*65536]);
+      assert.equal((await send(5)).status,429);
+      assert.equal((await send(5,background)).status,429);
+      assert.equal((await send(4)).status,200);
+      assert.equal((await send(4,background)).status,200);
+      assert.equal(calls.length,4);
+    } finally { block.resolve(); }
+    for (const response of await Promise.all(jobs)) assert.equal(response.status,200);
+    assert.equal(calls.length,4);
+    assert.deepEqual(usage(),[4*123]);
+  });
+}
 
 test('server background shares an active reader by JPEG and finishes after disconnect',async t=>{
   const started=Promise.withResolvers(),release=Promise.withResolvers();
@@ -435,14 +445,41 @@ test('server background shares an active reader by JPEG and finishes after disco
   try {
     await t.waitFor(()=>assert.equal(getEventListeners(signal,'abort').length,1));
     response.emit('close');
-    assert.deepEqual(await jev.background({id:'book',page:3}),{status:429,seconds:3});
+    assert.deepEqual(await jev.background({id:'book',page:3}),{status:200,data:layout(3,split)});
   } finally { release.resolve(); }
   await reader;
   assert.deepEqual(await job,{status:200,data:layout(1,split)});
   assert.equal(getEventListeners(signal,'abort').length,0);
   assert.deepEqual(await (await post()).json(),layout(1,split));
-  assert.equal(calls.length,2);
-  assert.deepEqual(usage(),[246]);
+  assert.equal(calls.length,4);
+  assert.deepEqual(usage(),[492]);
+});
+
+test('a concurrent token reservation defers the crop without repeating the overview',async t=>{
+  const started=Promise.withResolvers(),release=Promise.withResolvers();
+  // Два резерва помещаются, но после списания 123 токенов до возврата первого
+  // резерва на повторное резервирование для проверки границы не хватает пяти.
+  const {jev,calls,usage}=await setup(t,{monthlyUSD:'0.00551',async reply(input,n){
+    if (n===1) {
+      started.resolve();
+      await release.promise;
+      return answer(input,'B');
+    }
+    return answer(input);
+  }});
+  const first=jev.background({id:'book',page:1});
+  const second={id:'book',page:2};
+  try {
+    await reached(started,first);
+    assert.deepEqual(await jev.background(second),{status:429,seconds:1});
+    assert.deepEqual(usage(),[65536+123]);
+    assert.equal(calls.length,2);
+  } finally { release.resolve(); }
+  assert.deepEqual(await first,{status:200,data:layout(1,split)});
+  assert.deepEqual(await jev.background(second),{status:200,data:layout(2,split)});
+  assert.equal(calls.length,3);
+  assert.deepEqual(Object.keys(calls[2].questions),['A']);
+  assert.deepEqual(usage(),[369]);
 });
 
 test('server background respects editorial layout, cancellation and unavailable sources',async t=>{

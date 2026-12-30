@@ -55,7 +55,8 @@ test('Скачанные кадры доступны после перезагр
   await page.getByRole('button', { name: 'Действия · Орбита' }).click();
   await page.getByRole('button', { name: 'Скачать книгу · Орбита' }).click();
   await expect(page.locator('#downloadList')).toContainText('Кадры 8/8', { timeout: 15000 });
-  expect(requests).toEqual(
+  // Два запроса могут прийти в любом порядке. Каждая страница нужна ровно один раз.
+  expect(requests.toSorted(([a], [b]) => a.page - b.page)).toEqual(
     Array.from({ length: 8 }, (_, i) => [{ id: 'orbit', page: i + 1 }, sha256, '1']),
   );
   await context.setOffline(true);

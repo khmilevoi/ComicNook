@@ -16,6 +16,7 @@ function fixture(pages,fetch,online=true,layout,ready) {
     serviceWorker:ready && {controller:{}}};
   const document = {addEventListener:listen};
   function physical(id,page) {
+    if (id==='copy') return pages.find(t=>t.bookId==='large' && t.page===page-10);
     return pages.find(t => t.bookId===(id==='alias'?'sample':id) && t.page===page);
   }
   const store = {
@@ -47,6 +48,7 @@ function fixture(pages,fetch,online=true,layout,ready) {
       {editorial:book.id,page} : undefined
   });
   queue.start([{id:'sample',local:true,pages:4},{id:'second',local:true,pages:1},
+    {id:'large',local:true,pages:10},{id:'copy',local:true,pages:20},
     {id:'remote',local:false,pages:1}]);
   function next() {
     assert.equal(timers.length,1);
@@ -100,7 +102,6 @@ test('отказ карты одного тома не останавливае�
   });
   await next();
   await next();
-  await next();
   events.commit();
   await next();
   assert.equal(timers.length,0);
@@ -151,17 +152,16 @@ test('резервный ответ Jev с ручными кадрами не з
   assert.equal(saved.size,0);
 });
 
-test('existing and newly saved pages are queued serially, skipping reviewed and remote pages',async () => {
+test('existing and newly saved pages share the pool, skipping reviewed and remote pages',async () => {
   const pages = [target(4),target(1,'remote'),target(1),target(2)];
   const {queue,next,calls,events,timers} = fixture(pages,()=>ok);
   assert.equal(queue.status(item),'');
   await next();
-  assert.equal(calls.length,1);
+  assert.equal(calls.length,2);
   assert.equal(calls[0].path,'/api/jev/panels');
   assert.equal(calls[0].headers['X-Panel-Background'],'1');
   assert.equal(calls[0].headers['X-Panel-SHA256'],pages[2].sha256);
-  assert.equal(queue.status({...item,panels:1}),'Кадры 1/3');
-  await next();
+  assert.equal(queue.status({...item,panels:2}),'Кадры 2/3');
   await next();
   assert.equal(timers.length,0);
   pages.push(target(3));
@@ -187,20 +187,110 @@ test('физическая копия передаёт редакционную 
 });
 
 test('foreground shares a physical alias request and bypasses pending background work',async () => {
-  let resolve;
-  const {queue,next,calls} = fixture([target(1),target(2)],n=>n===1 ? new Promise(r=>resolve=r) : ok);
+  const gate = Promise.withResolvers();
+  const pages = [target(1),target(2),target(3)];
+  const {queue,next,calls} = fixture(pages,n=>n<=2 ? gate.promise : ok);
   const job = next();
   const controller = new AbortController();
   const alias = queue.read('alias',1,controller.signal);
-  await queue.read('sample',2,controller.signal);
-  assert.equal(calls.length,2);
-  assert.equal(calls[1].headers['X-Panel-Background'],undefined);
-  resolve(ok);
+  const current = queue.read('sample',3,controller.signal);
+  assert.deepEqual(calls.map(c=>c.body.page),[1,2,3]);
+  assert.deepEqual(calls.map(c=>c.headers['X-Panel-Background']),['1','1',undefined]);
+  assert.deepEqual(await current,panels);
+  gate.resolve(ok);
   await job;
   assert.deepEqual(await alias,panels);
   assert.deepEqual(await queue.read('alias',1,controller.signal),panels);
   await next();
-  assert.equal(calls.length,2);
+  assert.equal(calls.length,3);
+});
+
+test('освободившееся место принимает следующую страницу, пока первая ещё в работе',async () => {
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  const third = Promise.withResolvers();
+  const pages = [target(1),target(1),target(2),target(3),target(1,'second')];
+  const {next,calls,timers,events,document,saved} = fixture(pages,n =>
+    [first,second,third][n-1]?.promise ?? ok);
+  const initial = next();
+  events.commit();
+  assert.deepEqual(calls.map(c=>c.body.page),[1,2]);
+  assert.equal(timers.length,0);
+  second.resolve(ok);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual([...saved.keys()],['sample/2']);
+  assert.equal(timers[0].delay,0);
+  const refill = next();
+  assert.deepEqual(calls.map(c=>c.body.page),[1,2,3]);
+  document.hidden = true;
+  third.resolve(ok);
+  await refill;
+  assert.equal(timers.length,0);
+  document.hidden = false;
+  events.visibilitychange();
+  await next();
+  assert.deepEqual(calls[3].body,{id:'second',page:1});
+  first.resolve(ok);
+  await initial;
+  await next();
+  assert.equal(saved.size,4);
+  assert.equal(calls.length,4);
+  assert.equal(timers.length,0);
+});
+
+test('ответ 429 останавливает и соседнюю страницу, ожидающую редакционную карту',async () => {
+  const map = Promise.withResolvers();
+  const pages = [target(1),target(1,'second')];
+  const {next,calls,timers,events} = fixture(pages,n=>n===1 ?
+    {ok:false,status:429,headers:{get:()=> '1'}} : ok,true,path=>
+    path.includes('/second/') ? map.promise : Response.json({version:1,id:'sample',count:4,pages:{}}));
+  const batch = next();
+  events.commit();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.length,1);
+  map.resolve(Response.json({version:1,id:'second',count:1,pages:{}}));
+  await batch;
+  assert.equal(calls.length,1);
+  assert.equal(timers[0].delay,1000);
+  await next();
+  assert.deepEqual(calls.map(c=>c.body.id),['sample','second','sample']);
+});
+
+test('после готовой страницы приоритет получают ближайшие оригиналы алиаса без голодания очереди',async () => {
+  const pages = [target(1),target(2),target(3),...[1,5,4,3,2,6].map(n=>target(n,'large'))];
+  const {queue,next,calls,saved,document} = fixture(pages,()=>ok);
+  const reader = {hidden:false,dataset:{bookId:'copy',page:'11'}};
+  document.getElementById = id=>id==='reader' ? reader : null;
+  saved.set('large/1',panels);
+  // Читалка берёт готовую разметку и не вызывает queue.read().
+  queue.prepare({id:'copy',local:true,pages:20},11);
+  const sequence = () => calls.map(({body})=>body.id+'/'+body.page);
+  await next();
+  assert.deepEqual(sequence(),['large/2','large/3']);
+  await next();
+  assert.deepEqual(sequence().slice(2),['sample/1','large/4']);
+  reader.dataset.page='14';
+  reader.hidden=true;
+  await next();
+  assert.deepEqual(sequence().slice(4),['sample/2','sample/3']);
+  await next();
+  assert.deepEqual(sequence().slice(6),['large/5','large/6']);
+});
+
+test('приоритет не обходит отказ сервера, отсрочку и границы скачанного диапазона',async () => {
+  const pages = [target(1),target(2,'large'),target(4,'large')];
+  const {queue,next,calls,timers,document} = fixture(pages,n=>n===1 ?
+    {ok:false,status:409} : n===2 ? {ok:false,status:429,headers:{get:()=> '3'}} : ok);
+  document.getElementById = ()=>({hidden:false,dataset:{bookId:'large',page:'1'}});
+  await next();
+  assert.deepEqual(calls.map(c=>c.body.page),[2,4]);
+  // Перелистывание во время паузы не отправляет новых запросов.
+  queue.prepare({id:'large',local:true,pages:10},1);
+  await next();
+  if (calls.length===2) {
+    assert.equal(timers[0].delay,3000);
+    await next();
+  }
+  assert.deepEqual(calls.map(c=>c.body.page),[2,4,1,4]);
 });
 
 test('offline, hidden and data saver pause work, reconnect resumes with server backoff',async () => {

@@ -19,8 +19,9 @@ module.exports = function preparation(db,{preparePanels,readCatalog,stamp,manual
   const put = db.prepare(`INSERT INTO preparation(id,n,version,stage) VALUES(?,?,?,'layout')
     ON CONFLICT(id,n) DO UPDATE SET version=excluded.version,stage='layout'
     WHERE preparation.version<>excluded.version`);
+  const slots = 2;
   const next = db.prepare(`SELECT id,n,version FROM preparation WHERE stage=?
-    AND id NOT IN (SELECT id FROM paused_books) ORDER BY rowid LIMIT 1`);
+    AND id NOT IN (SELECT id FROM paused_books) ORDER BY rowid LIMIT ?`);
   const priority = db.prepare('SELECT id,n,version FROM preparation WHERE id=? AND n=? AND stage=?');
   const set = db.prepare('UPDATE preparation SET stage=? WHERE id=? AND n=? AND version=?');
   const remove = db.prepare('DELETE FROM preparation WHERE id=? AND n=? AND version=?');
@@ -29,7 +30,9 @@ module.exports = function preparation(db,{preparePanels,readCatalog,stamp,manual
     ON CONFLICT(id,n) DO UPDATE SET version=excluded.version
     WHERE preparation_attempts.version<>excluded.version`);
   const release = db.prepare('DELETE FROM preparation_attempts WHERE id=? AND n=? AND version=?');
-  let scheduled, active, retry, foreground;
+  const active = new Map(), delayed = new Map();
+  const key = item=>item.id+'/'+item.n;
+  let scheduled, foreground, closed=false;
 
   function fits(id,pages) {
     let size = count.get().total;
@@ -54,11 +57,13 @@ module.exports = function preparation(db,{preparePanels,readCatalog,stamp,manual
   }
 
   function take(stage) {
+    const available = item=>stage!=='layout' || (!active.has(key(item)) && !delayed.has(key(item)));
     if (foreground && !paused.get(foreground.id)) {
       const item = priority.get(foreground.id,foreground.n,stage);
-      if (item) return item;
+      if (item && available(item)) return item;
     }
-    return next.get(stage);
+    // При свободном слоте занята максимум одна из первых двух строк.
+    return next.all(stage,stage==='layout' ? slots : 1).find(available);
   }
 
   function finishGeometry({id,n,version}) {
@@ -71,14 +76,16 @@ module.exports = function preparation(db,{preparePanels,readCatalog,stamp,manual
     return item;
   }
 
-  async function processPage({id,n,version}) {
+  async function processPage(item) {
+    const {id,n,version}=item;
     const change = stage=>set.run(stage,id,n,version);
     if (!(readCatalog()?.get(id)>=n) || stamp(id,n)!==version ||
         await manual.pageLayout(id,n) || await manual.page(id,n)) {
       finishGeometry({id,n,version});
       return;
     }
-    if (signal.aborted || paused.get(id) || stamp(id,n)!==version) {
+    if (closed || signal.aborted) return;
+    if (paused.get(id) || stamp(id,n)!==version) {
       finishGeometry({id,n,version});
       return;
     }
@@ -91,14 +98,20 @@ module.exports = function preparation(db,{preparePanels,readCatalog,stamp,manual
       return;
     }
     const result = await preparePanels({id,page:n},signal);
-    if (signal.aborted) return;
+    if (closed || signal.aborted) return;
     if (!result || result.status===200 || result.status===404 || result.seconds>0) {
       release.run(id,n,version);
     }
     if (result?.status===429 && result.seconds>0) {
-      change('layout');
-      retry = setTimeout(()=>{ retry=undefined; wake(); },result.seconds*1000);
-      retry.unref();
+      if (!change('layout').changes) return;
+      // Задержка касается одного слота. Не перебираем всю очередь при
+      // ответе 429, не запускаем эту же страницу из соседнего слота.
+      const timer=setTimeout(()=>{
+        delayed.delete(key(item));
+        wake();
+      },result.seconds*1000);
+      timer.unref();
+      delayed.set(key(item),timer);
       return;
     }
     // Missing credentials, an exhausted budget or a failed layout must never
@@ -108,27 +121,33 @@ module.exports = function preparation(db,{preparePanels,readCatalog,stamp,manual
   }
 
   function wake() {
-    if (signal.aborted || scheduled || retry || active) return;
+    if (closed || signal.aborted || scheduled || active.size+delayed.size>=slots) return;
     scheduled = setImmediate(()=>{
       scheduled = undefined;
-      if (signal.aborted) return;
-      const item = take('layout');
-      if (!item) return;
-      active = processPage(item).catch(()=>{
-        if (signal.aborted) return;
-        set.run('geometry',item.id,item.n,item.version);
-        kick();
-      }).finally(()=>{
-        active = undefined;
-        wake();
-      });
+      while (!closed && !signal.aborted && active.size+delayed.size<slots) {
+        const item = take('layout');
+        if (!item) return;
+        // Резервируем страницу до первой асинхронной проверки разметки.
+        // До перехода в running перезапуск не теряет неоплаченные задания.
+        const task=Promise.resolve().then(()=>processPage(item)).catch(()=>{
+          if (closed || signal.aborted) return;
+          set.run('geometry',item.id,item.n,item.version);
+          kick();
+        }).finally(()=>{
+          active.delete(key(item));
+          wake();
+        });
+        active.set(key(item),task);
+      }
     });
   }
 
   wake();
   return {fits,add,wake,nextGeometry,finishGeometry,close() {
+    closed=true;
     clearImmediate(scheduled);
-    clearTimeout(retry);
-    return active;
+    for (const timer of delayed.values()) clearTimeout(timer);
+    delayed.clear();
+    if (active.size) return Promise.allSettled(active.values());
   }};
 };

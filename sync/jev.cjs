@@ -32,6 +32,12 @@ async function source(root,id,page) {
 }
 
 class BudgetExceeded extends Error {}
+class RetryLater extends Error {
+  constructor(seconds) {
+    super();
+    this.seconds=seconds;
+  }
+}
 
 function budget(db,usd) {
   const cap = Math.floor(Number(usd)*1e9);
@@ -40,12 +46,24 @@ function budget(db,usd) {
     ON CONFLICT(month) DO UPDATE SET tokens=tokens+excluded.tokens
     WHERE tokens+excluded.tokens<=?`);
   const refund = db.prepare('UPDATE jev_usage SET tokens=tokens-? WHERE month=?');
+  const pending = new Map();
   return now=>{
     const month = new Date(now).toISOString().slice(0,7);
-    if (!Number.isSafeInteger(cap) || cap<maxTokens*rate ||
-        reserve.run(month,maxTokens,Math.floor(cap/rate)).changes!==1) throw new BudgetExceeded();
+    if (!Number.isSafeInteger(cap) || cap<maxTokens*rate) throw new BudgetExceeded();
+    if (!reserve.run(month,maxTokens,Math.floor(cap/rate)).changes) {
+      // Пока соседняя страница ждёт ответа, её резерв может быть больше
+      // фактической цены. Отказ до отправки безопасно отложить на секунду.
+      if (pending.has(month)) throw new RetryLater(1);
+      throw new BudgetExceeded();
+    }
+    pending.set(month,(pending.get(month) ?? 0)+1);
     // A crash, timeout or malformed response retains the entire reservation.
-    return used=>refund.run(maxTokens-used,month);
+    return used=>{
+      const count=pending.get(month)-1;
+      if (count) pending.set(month,count);
+      else pending.delete(month);
+      if (used!==undefined) refund.run(maxTokens-used,month);
+    };
   };
 }
 
@@ -69,8 +87,9 @@ module.exports = function createJev(db,catalog,readCatalog,{
 
   async function ask(input,key,signal) {
     signal.throwIfAborted();
-    check(now()>=cooldown);
+    if (now()<cooldown) throw new RetryLater(60);
     const settle = reserve(now());
+    let charged;
     try {
       const response = await request('https://api.typesafe.ai/v1/systemone',{
         method:'POST',redirect:'error',signal,
@@ -85,12 +104,12 @@ module.exports = function createJev(db,catalog,readCatalog,{
       const used=result.usage?.input_tokens;
       check(result.model===model && Number.isSafeInteger(used) && used>0 && used<=maxTokens);
       const answers = validate(result.answers,input.questions);
-      settle(result.usage.input_tokens);
+      charged=used;
       return answers;
     } catch (error) {
       cooldown=now()+60000;
       throw error;
-    }
+    } finally { settle(charged); }
   }
 
   async function detect(bytes,sha256,key,readers,detailed=false) {
@@ -170,7 +189,7 @@ module.exports = function createJev(db,catalog,readCatalog,{
     if (!idOK(id) || !Number.isSafeInteger(page) || page<1 ||
         Object.keys(body).length!==2 ||
         (expected!==undefined && !/^[a-f0-9]{64}$/.test(expected))) return {status:400};
-    if (reading>=(background ? 3 : 4)) return {status:429,seconds:3};
+    if (reading>=(background ? 3 : 4)) return {status:429,seconds:1};
     try {
       let bytes,key;
       reading++;
@@ -207,14 +226,20 @@ module.exports = function createJev(db,catalog,readCatalog,{
         let task=tasks.get(hash);
         if (!task) {
           if (cooldown>now()) return {status:429,seconds:60};
-          // A download can share any running task, but cannot take the last reader slot.
-          if (tasks.size>=(background ? 1 : 2)) return {status:429,seconds:3};
-          task={readers:new Set()};
+          // Две фоновые страницы и отдельное место для читалки независимо
+          // от порядка запросов. Готовый кеш и общий SHA не занимают места.
+          // Запрос без подписчиков всё ещё может ожидать оплаченный ответ.
+          const downloads=[...tasks.values()].filter(item=>item.downloads || !item.readers.size);
+          if (tasks.size>=3 || (background && downloads.length>=2)) return {status:429,seconds:1};
+          task={readers:new Set(),downloads:0};
           task.result=detect(bytes,sha256,key,task.readers).finally(()=>tasks.delete(hash));
           tasks.set(hash,task);
         }
         // Уход читателя не отменяет работу, нужную другому клиенту или серверу.
-        const detach=()=>task.readers.delete(detach);
+        const detach=()=>{
+          if (task.readers.delete(detach) && background) task.downloads--;
+        };
+        if (background) task.downloads++;
         task.readers.add(detach);
         signal?.addEventListener('abort',detach,{once:true});
         try { panels=await task.result; }
@@ -225,6 +250,7 @@ module.exports = function createJev(db,catalog,readCatalog,{
       }
       return {status:200,data:{panels,version,sha256}};
     } catch (error) {
+      if (error instanceof RetryLater) return {status:429,seconds:error.seconds};
       if (error instanceof BudgetExceeded) {
         const time=new Date(now());
         const next=Date.UTC(time.getUTCFullYear(),time.getUTCMonth()+1,1);

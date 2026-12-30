@@ -3,6 +3,7 @@
 (function(root) {
   'use strict';
   const endpoint = '/api/translation';
+  const prefetch = typeof module !== 'undefined' ? require('./offline.js').prefetch : root.PanelOffline.prefetch;
   const path = (id,n) => endpoint+'/'+id+'/'+n+'.jpg';
   const post = data => ({method:'POST',headers:{'X-Panel':'1','Content-Type':'application/json'},
     body:JSON.stringify(data)});
@@ -65,7 +66,8 @@
       finally { submitting.delete(item.id); }
     }
     async function submitSmart(item,signal,selected,knownStatus) {
-      if (!item.smart || item.arc || signal?.aborted || unavailable() || (!knownStatus && !selected())) return;
+      if (!item.smart || item.arc || signal?.aborted || unavailable() || env.document?.hidden ||
+          (!knownStatus && !selected())) return;
       const {id,bookId,first,last} = item;
       const direct = !knownStatus;
       if (!knownStatus) {
@@ -81,7 +83,7 @@
       for (let n=first;n<=last;n++) {
         if (!known.has(n) && !store.translated(bookId,n)) pages.push(n);
       }
-      if (!pages.length || signal?.aborted || unavailable() || !selected()) return;
+      if (!pages.length || signal?.aborted || unavailable() || env.document?.hidden || !selected()) return;
       const live = store.snapshot().items.find(i => i.id===id);
       if (!live?.smart || live.arc || live.issueId!==item.issueId || live.bookId!==bookId ||
           live.first!==first || live.last!==last || !['downloading','ready'].includes(live.status)) return;
@@ -162,6 +164,50 @@
 
     // Ask only about local titles, never the entire server library.
     let checkRepairs = true;
+    let fetching;
+    // A live hidden tab may finish this confirmed batch of read-only requests.
+    // Polling and automatic submissions still require a visible tab.
+    const deferImages = () => unavailable() || store.snapshot().active;
+    async function saveReady(id,owned,revision,needed,version) {
+      if (!owned.size) return;
+      if (deferImages() || version!==controlVersion) { checkRepairs = true; return; }
+      const controller = fetching = new AbortController();
+      const interrupted = () => controller.signal.aborted || version!==controlVersion || deferImages();
+      // Only overlap read-only requests. Save in order so originals and the
+      // remaining quota are checked against the previous committed page.
+      const images = prefetch([...owned],async(n,signal)=>{
+        if (interrupted() || !store.has(id,n) || !needed(n)) return;
+        const hash = revision(n), previous = store.translationRevision?.(id,n);
+        const image = await request(path(id,n)+(hash ? '?revision='+hash : ''),{
+          signal:AbortSignal.any([signal,AbortSignal.timeout(20000)])
+        });
+        if (!image.ok) throw Error();
+        return {image,hash,previous};
+      },controller.signal,2);
+      try {
+        for (const n of owned) {
+          const result = await images.take(n);
+          if (interrupted()) { checkRepairs = true; return; }
+          if (!result || !store.has(id,n) || !needed(n)) continue;
+          const {image,hash,previous} = result;
+          if (previous!==store.translationRevision?.(id,n)) continue;
+          try {
+            const blob = await store.storeTranslation(id,n,image,hash,undefined,controller.signal);
+            if (store.translated(id,n)) env.dispatchEvent(new CustomEvent('panel:translation-saved',{detail:{id,page:n,repair:hash && blob}}));
+          } catch {
+            if (interrupted()) { checkRepairs = true; return; }
+            return 'Не удалось сохранить перевод';
+          }
+        }
+      } catch (error) {
+        checkRepairs = true;
+        if (!interrupted()) throw error;
+      } finally {
+        images.stop();
+        controller.abort();
+        fetching = null;
+      }
+    }
     async function sync() {
       const version = controlVersion;
       const snapshot = store.snapshot();
@@ -177,6 +223,7 @@
       const catalog = Object.create(null), ids = [...books.keys()];
       let disabled = false;
       for (let i=0;i<ids.length;i+=64) {
+        if (unavailable() || env.document?.hidden) return;
         const response = await request(endpoint+'?ids='+ids.slice(i,i+64).join(','));
         if (!response.ok) return 60000;
         if (response.headers.get('X-Panel-Translation')==='disabled') disabled = true;
@@ -224,26 +271,8 @@
             }
             message(status.join(' · '),item);
           }
-          // Give original downloads first use of the device's remaining space.
-          for (const n of owned) {
-            if (!store.has(id,n) || !needed(n)) continue;
-            if (store.snapshot().active || unavailable() || env.document?.hidden) {
-              checkRepairs = true;
-              break;
-            }
-            // A versioned GET bypasses even older offline-first workers.
-            const hash = revision(n);
-            const image = await request(path(id,n)+(hash ? '?revision='+hash : ''));
-            if (!image.ok) throw Error();
-            try {
-              const blob = await store.storeTranslation(id,n,image,hash);
-              if (store.translated(id,n)) env.dispatchEvent(new CustomEvent('panel:translation-saved',{detail:{id,page:n,repair:hash && blob}}));
-            }
-            catch {
-              for (const item of items) message('Не удалось сохранить перевод',item);
-              break;
-            }
-          }
+          const warning = await saveReady(id,owned,revision,needed,version);
+          if (warning) for (const item of items) message(warning,item);
         } catch {
           for (const item of items) message('Перевод недоступен',item);
         }
@@ -252,6 +281,7 @@
     }
     let timer, running = false, dirty = false;
     function refresh(delay = 250,repairs = false) {
+      if (fetching && deferImages()) fetching.abort();
       if (repairs) checkRepairs = true;
       clearTimeout(timer);
       if (running) { dirty = true; return; }

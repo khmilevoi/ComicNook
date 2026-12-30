@@ -53,11 +53,15 @@ async function serve(page, background) {
   // fast machines Chrome cannot complete it before we capture its ID.
   const pages = Promise.withResolvers();
   const imageRequests = [];
+  const sent = [];
   const server = createServer(async (req, res) => {
     const path = new URL(req.url, 'http://localhost').pathname;
     if (path.endsWith('.jpg')) imageRequests.push(req.url);
     const file = files.get(path);
-    if (background && /^\/library\/orbit\/\d+\.jpg$/.test(path)) await pages.promise;
+    if (background && /^\/library\/orbit\/\d+\.jpg$/.test(path)) {
+      await pages.promise;
+      res.once('finish', () => sent.push(path));
+    }
     if (path === '/api/translation/orbit/2.jpg') {
       res.setHeader('X-Panel-Dialogues', JSON.stringify([{ x: 0.1, y: 0.2, w: 0.3, h: 0.1 }]));
     }
@@ -75,6 +79,18 @@ async function serve(page, background) {
     current,
     releasePages: pages.resolve,
     imageRequests,
+    sent,
+    addArc() {
+      const arc = { id: 'space', title: 'Космос' };
+      const catalog = [
+        { ...book, arc: { ...arc, order: 1 } },
+        { id: 'comet', title: 'Комета', pages: 3, arc: { ...arc, order: 2 } },
+      ];
+      files.set('/library/index.json', ['application/json', JSON.stringify(catalog)]);
+      for (const name of ['cover', '1', '2', '3']) {
+        files.set('/library/comet/' + name + '.jpg', files.get('/library/orbit/' + name + '.jpg'));
+      }
+    },
     complete() {
       for (const n of [1, 3]) {
         files.set(
@@ -138,6 +154,7 @@ async function saved(page) {
       Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())));
     return {
       items: library.items,
+      background: library.background?.token ?? null,
       sizes: [...library.sizes],
       keys,
       hashes: await Promise.all(blobs.map(digest)),
@@ -280,8 +297,9 @@ async function verifyUpdate({ session, background }) {
   await cold.locator('#downloads .close').click();
   await cold.getByRole('link', resume).click();
   await expectImage(cold, 2);
-  expect(await cold.evaluate(() => globalThis.PanelOffline.translationDialogues('orbit', 2)))
-    .toEqual([{ x: 0.1, y: 0.2, w: 0.3, h: 0.1 }]);
+  expect(
+    await cold.evaluate(() => globalThis.PanelOffline.translationDialogues('orbit', 2)),
+  ).toEqual([{ x: 0.1, y: 0.2, w: 0.3, h: 0.1 }]);
   await cold.getByRole('button', { name: 'Показать перевод' }).click();
   await expectImage(cold, 2, true);
   await cold.getByRole('button', { name: 'Показать оригинал' }).click();
@@ -335,4 +353,79 @@ test('Исправление обновляет только открытый п
 test.describe('Chrome Background Fetch', () => {
   test.use({ background: true });
   test('Книга и перевод доступны после обновления PWA офлайн', verifyUpdate);
+
+  for (const [mode, title] of [
+    ['manual', 'Ручная загрузка'],
+    ['smart', 'По пять'],
+    ['all', 'Целиком'],
+  ]) {
+    test(
+      title + ' · Chrome сохраняет выпуск после закрытия Panel и открывает все страницы без сети',
+      async ({ session }) => {
+        test.setTimeout(100_000);
+        const { page, server } = session;
+        const context = page.context();
+        server.update();
+        if (mode !== 'manual') server.addArc();
+        await page.goto(server.origin);
+        await page.waitForFunction(() => navigator.serviceWorker.controller?.state === 'activated');
+        await page.locator('[data-mode="volumes"]').click();
+        if (mode === 'manual') {
+          await page.getByRole('button', { name: 'Действия · Орбита' }).click();
+          await page.getByRole('button', { name: 'Скачать книгу · Орбита' }).click();
+        } else {
+          // Запускаем настоящую очередь без открытия читалки и её отдельных запросов JPEG.
+          const active = await page.evaluate((mode) => {
+            window.PanelArcs.start('local:imported-space', mode);
+            const [queue] = window.PanelArcs.queues();
+            return [queue.mode, queue.books.map((issue) => issue.id)];
+          }, mode);
+          expect(active).toEqual([mode, ['local-orbit-1', 'local-comet-1']]);
+          await page.locator('#openDownloads').click();
+          await expect(page.locator('#smartStatus')).toContainText('В фоне только этот выпуск');
+        }
+        await expect(page.locator('#downloadList')).toContainText('В фоне');
+        const ids = await page.evaluate(async () =>
+          (await navigator.serviceWorker.ready).backgroundFetch.getIds(),
+        );
+        expect(ids).toEqual([expect.stringMatching(/^panel-books-/)]);
+        await page.waitForFunction(async () => !!(await caches.match('/library/orbit/cover.jpg')));
+        expect(await saved(page)).toMatchObject({ background: ids[0], keys: [] });
+
+        // Сохраняем процесс Chrome, но ни одного окна Panel. На сервере ещё удержаны все JPEG.
+        await context.newPage();
+        await page.close();
+        expect(context.pages().map((tab) => tab.url())).toEqual(['about:blank']);
+        expect(server.sent).toEqual([]);
+        server.releasePages();
+        const paths = [1, 2, 3].map((n) => '/library/orbit/' + n + '.jpg');
+        await expect.poll(() => [...server.sent].sort(), { timeout: 35_000 }).toEqual(paths);
+
+        // После отправки последнего JPEG проверяем через воркер реальную IndexedDB до перезапуска.
+        const worker = context.serviceWorkers().find((sw) => sw.url() === server.origin + '/sw.js');
+        await expect.poll(async () => (await saved(worker)).background).toBeNull();
+        const complete = await saved(worker);
+        expect(complete.keys).toEqual(['orbit/1', 'orbit/2', 'orbit/3']);
+        expect(complete.items).toMatchObject([{ bookId: 'orbit', first: 1, last: 3 }]);
+        if (mode !== 'manual')
+          expect(complete.items[0][mode === 'all' ? 'arc' : 'smart']).toBe(true);
+        expect(server.imageRequests.filter((name) => /\/\d+\.jpg$/.test(name)).sort()).toEqual(
+          paths,
+        );
+
+        const cold = await session.restartOffline();
+        const response = await cold.goto(server.origin);
+        expect(response.fromServiceWorker()).toBe(true);
+        expect(await cold.evaluate(() => navigator.onLine)).toBe(false);
+        expect(await saved(cold)).toEqual(complete);
+        await cold.locator('#openDownloads').click();
+        await expect(cold.locator('#downloadList')).toContainText('Скачано · 3 стр.');
+        await cold.getByRole('link', { name: 'Читать · Орбита' }).click();
+        for (let n = 1; n <= book.pages; n++) {
+          if (n > 1) await cold.getByRole('button', { name: 'Вперёд на страницу' }).click();
+          await expectImage(cold, n);
+        }
+      },
+    );
+  }
 });

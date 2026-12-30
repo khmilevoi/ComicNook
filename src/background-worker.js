@@ -113,41 +113,48 @@
     const total = task.last-task.first+1;
     let done = snapshot()?.done || 0;
     let error = failure === 'quota-exceeded' ? storageError : '';
+    let queue;
     try {
       await notify(token,'processing',done,total);
       const pages = await responses(event.registration,task);
-      let nextStatus = Date.now()+750;
-      for (const n of task.numbers) {
+      // Читаем следующую запись Chrome во время обработки предыдущей.
+      // Транзакции и проверка квоты остаются строго последовательными.
+      queue = panel.prefetch(task.numbers,async (n,signal) => {
         const page = pages.get(n);
         pages.delete(n);
         const response = await page?.response;
         if (!response) {
           // A bad status is ambiguous unless Chrome supplies the HTTP code.
           if (failure !== 'bad-status' && (page || event.type === 'backgroundfetchfail')) network = true;
-          continue;
+          return;
         }
         if (response.redirected || (response.url && response.url !== page.url)) {
           terminal = true;
-          continue;
+          return;
         }
         // Chrome may label a dropped connection "bad-status", but the
         // individual Response.error() still distinguishes it from HTTP 404.
         if (response.status === 0 && response.type === 'error') {
           network = true;
-          continue;
+          return;
         }
         if (response.status !== undefined && response.status !== 200) {
           if ([500,502,503,504].includes(response.status)) network = true;
           else terminal = true;
-          continue;
+          return;
         }
         try {
-          await panel.storeBackground(token,n,response);
+          return await panel.prepareBackground(token,n,response,signal);
         } catch (reason) {
           if (reason?.code !== 'PAGE') throw reason;
           terminal = true;
           // A single invalid JPEG must not discard the other completed records.
         }
+      },undefined,2);
+      let nextStatus = Date.now()+750;
+      for (const n of task.numbers) {
+        const write = await queue.take(n);
+        if (write) await write();
         if (panel.background()?.token !== token) return;
         if (Date.now() >= nextStatus) {
           done = snapshot()?.done || 0;
@@ -160,13 +167,16 @@
       else if (reason?.code === 'STORAGE' || reason?.name === 'QuotaExceededError') terminal = true;
       if (!paused) error = reason?.code === 'STORAGE' ? reason.message :
         reason?.name === 'QuotaExceededError' ? storageError : retry;
-    }
+    } finally { queue?.stop(); }
     const item = snapshot();
     if (!item || panel.background()?.token !== token) return;
     done = item.done;
     const incomplete = done !== total && !paused;
-    if (!await panel.finishBackground(token,incomplete ? error || retry : '',
-      incomplete && network && !terminal)) return;
+    // Chrome's own Cancel button must not cause the arc to restart on reopen.
+    // A pause requested from Panel takes precedence in the IDB transaction.
+    const cancelled = paused && task.managed && done !== total;
+    const reason = cancelled ? 'Загрузка отменена в браузере.' : incomplete ? error || retry : '';
+    if (!await panel.finishBackground(token,reason,incomplete && network && !terminal,cancelled)) return;
     const phase = snapshot()?.status;
     await notify(token,phase,done,total);
     await self.PanelRetry?.schedule(self.registration,panel.snapshot());

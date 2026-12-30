@@ -92,3 +92,26 @@ test('old workers and rejected registrations fall back without an abandoned rese
     assert.deepEqual(calls,failed ? ['reserve','register','release','foreground'] : ['foreground']);
   }
 });
+
+test('only one registration can be pending and pausing before Chrome responds cannot restart it',async()=>{
+  const {client,calls,store,env} = fixture();
+  const bg = (await env.navigator.serviceWorker.getRegistration()).backgroundFetch;
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const register = bg.fetch;
+  let allowed = true;
+  bg.get = async()=>undefined;
+  bg.fetch = async(...args)=>{
+    entered.resolve();
+    await release.promise;
+    return register(...args);
+  };
+  const pending = client.start(item,undefined,undefined,undefined,()=>allowed);
+  await assert.rejects(client.start(item));
+  await entered.promise;
+  allowed = false;
+  await client.stop(item.id);
+  release.resolve();
+  await pending;
+  assert.equal(store.snapshot().background,null);
+  assert.deepEqual(calls,['reserve','release','register','abort']);
+});

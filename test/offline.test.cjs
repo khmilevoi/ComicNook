@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const {join} = require('node:path');
 const {readFileSync} = require('node:fs');
 const {runInNewContext} = require('node:vm');
-const {create,compress} = require('../src/offline.js');
+const {create,compress,decodePage} = require('../src/offline.js');
 
 const book = {id:'book:volume',bookId:'volume',title:'Том 1',first:1,last:5};
 const issue = {...book,id:'issue:2',title:'Выпуск 2',first:2,last:3};
@@ -58,7 +58,9 @@ test('cancel, reload without network and resume a partial range',async () => {
   await api.download(book);
   unsubscribe();
   assert.ok(observed.includes(1));
-  assert.deepEqual(db.transfers,[1,2]);
+  // Two speculative transfers may have completed, but neither was committed.
+  assert.deepEqual(db.transfers,[1,2,3,4]);
+  assert.deepEqual([...db.pages.keys()],['volume/1','volume/2']);
   assert.equal(api.snapshot().items[0].status,'paused');
   const next = create(db);
   await next.ready;
@@ -66,8 +68,98 @@ test('cancel, reload without network and resume a partial range',async () => {
   assert.equal(partial.status,'paused');
   assert.equal(partial.done,2);
   await next.download(partial);
-  assert.deepEqual(db.transfers,[1,2,3,4,5]);
+  assert.deepEqual(db.transfers,[1,2,3,4,3,4,5]);
+  assert.deepEqual([...db.pages.keys()],['volume/1','volume/2','volume/3','volume/4','volume/5']);
   assert.equal(next.snapshot().items[0].status,'ready');
+});
+
+test('окно на три физических страницы ждёт запись первой, пропускает повторы и отменяется сразу',async()=>{
+  const db = memory(), requests = [], aborted = [];
+  const first = Promise.withResolvers(), third = Promise.withResolvers();
+  const api = create({...db,peers:key=>key==='volume/2'?['volume/1']:[],
+    load:async (id,n,signal)=>{
+      requests.push(n);
+      if (n===1) await first.promise;
+      if (n===4) third.resolve();
+      if (n>=4) await new Promise((_,reject)=>signal.addEventListener('abort',()=>{
+        aborted.push(n);
+        reject(signal.reason);
+      }));
+      return page;
+    }
+  });
+  api.subscribe(({active,items})=>{ if (active && items[0]?.done===3) api.cancel(active); });
+  const task = api.download(book);
+  await third.promise;
+  assert.deepEqual(requests,[1,3,4]);
+  assert.equal(db.pages.size,0);
+  first.resolve();
+  await task;
+  assert.deepEqual([...db.pages.keys()],['volume/1','volume/3']);
+  assert.deepEqual(aborted,[4,5]);
+  assert.equal(api.snapshot().items[0].reused,1);
+});
+
+test('новая ссылка закрывает отказавший запрос и не блокирует отменённый хвост',async()=>{
+  const db = memory(), requests = [], aborted = Promise.withResolvers();
+  let canLink=false;
+  const api = create({...db,peers:key=>canLink && key==='volume/2'?['volume/1']:[],
+    load:async (id,n,signal)=>{
+      requests.push(n);
+      if (n===1) await aborted.promise;
+      if (n===2) throw TypeError('network');
+      if (n===3 && !canLink) {
+        await new Promise((_,reject)=>signal.addEventListener('abort',()=>{
+          canLink=true;
+          aborted.resolve();
+          reject(signal.reason);
+        }));
+      }
+      return page;
+    }
+  });
+  await api.download({...book,last:3});
+  assert.deepEqual(requests,[1,2,3,3]);
+  assert.deepEqual([...db.pages.keys()],['volume/1','volume/3']);
+  assert.equal(api.snapshot().items[0].status,'ready');
+  assert.equal(api.snapshot().items[0].reused,1);
+});
+
+test('ранний отказ второй страницы отменяет хвост и сохраняет первую до повтора',async()=>{
+  const db = memory(), first = Promise.withResolvers(), stopped = Promise.withResolvers();
+  const requested = [];
+  const api = create({...db,load:async (id,n,signal)=>{
+    requested.push(n);
+    if (n===1) return first.promise;
+    if (n===2) throw TypeError('network');
+    await new Promise((_,reject)=>signal.addEventListener('abort',()=>{
+      stopped.resolve(n);
+      reject(signal.reason);
+    }));
+  }});
+  const task = api.download(book);
+  assert.equal(await stopped.promise,3);
+  assert.equal(db.pages.size,0);
+  first.resolve(page);
+  await assert.rejects(task,/соединение/);
+  assert.deepEqual(requested,[1,2,3]);
+  assert.deepEqual([...db.pages.keys()],['volume/1']);
+  assert.equal(api.snapshot().items[0].status,'waiting');
+});
+
+test('автоматический резерв проверяет актуальность и запускает перевод один раз даже без новых JPEG',async()=>{
+  const db = memory(), api = create(db), reserved = [];
+  const item = {...issue,smart:true,issueId:'123'};
+  const callback = row=>reserved.push(row.id);
+  await api.download(item,null,undefined,callback,()=>false);
+  await api.beginBackground(item,null,'panel-books-test',undefined,callback,()=>false);
+  assert.equal(api.snapshot().items.length,0);
+  await api.download(book);
+  for (let i=0;i<2;i++) {
+    assert.equal(await api.beginBackground(item,null,'panel-books-test',undefined,callback,()=>true),null);
+  }
+  assert.deepEqual(reserved,[issue.id]);
+  assert.equal(api.snapshot().items[1].status,'ready');
 });
 
 test('Russian pages share overlapping ranges, count toward quota and go away with the last owner',async () => {
@@ -215,6 +307,8 @@ test('waiting items survive a restart and each retry token has exactly one owner
   await assert.rejects(failed.download({...issue,smart:true,issueId:'123'}));
   const other = {...book,id:'another',bookId:'another',first:3};
   await assert.rejects(failed.download(other));
+  assert.deepEqual(db.transfers,[2,4,5]);
+  assert.deepEqual([...db.pages.keys()],['volume/2']);
   const a = create(db), b = create(db);
   await Promise.all([a.ready,b.ready]);
   const [first,second] = a.snapshot().items;
@@ -224,7 +318,8 @@ test('waiting items survive a restart and each retry token has exactly one owner
   assert.notEqual(first.retry.token,second.retry.token);
   const attempts = await Promise.all([a.download(first,null,first.retry.token),b.download(first,null,first.retry.token)]);
   assert.deepEqual(attempts.sort(),[false,true]);
-  assert.deepEqual(db.transfers,[2,3]);
+  assert.deepEqual(db.transfers,[2,4,5,3]);
+  assert.deepEqual([...db.pages.keys()],['volume/2','volume/3']);
   await a.refresh();
   assert.equal(a.snapshot().items[0].status,'ready');
   assert.equal(a.snapshot().items[0].retry,undefined);
@@ -253,6 +348,51 @@ test('a late network rejection cannot queue a removed or replaced copy',async ()
   await assert.rejects(old);
   await second.refresh();
   assert.equal(second.snapshot().items[0].status,'paused');
+});
+
+test('два кодека доступны только для двух малых JPEG на достаточно мощном устройстве',async t=>{
+  const nav = Object.getOwnPropertyDescriptor(global,'navigator');
+  const device = {hardwareConcurrency:8,deviceMemory:8};
+  t.mock.method(global.crypto.subtle,'digest',async()=>new ArrayBuffer(32));
+  Object.defineProperty(global,'navigator',{configurable:true,value:device});
+  t.after(()=>{
+    Object.defineProperty(global,'navigator',nav);
+    delete global.OffscreenCanvas;
+    delete global.createImageBitmap;
+  });
+  let peak,active=0;
+  global.createImageBitmap=async()=>({width:200,height:200,close(){}});
+  global.OffscreenCanvas=class {
+    getContext(){return {drawImage(){}};}
+    async convertToBlob() {
+      peak=Math.max(peak,++active);
+      await new Promise(resolve=>setImmediate(resolve));
+      active--;
+      return new Blob(['w'],{type:'image/webp'});
+    }
+  };
+  const header = (side,marker=192)=>new Uint8Array([
+    255,216,255,224,0,2,255,marker,0,11,8,side>>8,side&255,side>>8,side&255,1,1,17,0
+  ]);
+  const small=header(2000), large=header(2001);
+  async function measure(...images) {
+    peak=0;
+    await Promise.all(images.map((bytes,i)=>decodePage({
+      status:200,headers:new Headers({'Content-Type':'image/jpeg'}),
+      blob:async()=>new Blob([bytes],{type:'image/jpeg'})
+    },i+1)));
+    return peak;
+  }
+  assert.equal(await measure(small,header(1280,194),small),2);
+  assert.equal(await measure(large,small),1);
+  assert.equal(await measure(small,large),1);
+  assert.equal(await measure(small,page),1);
+  assert.equal(await measure(small,header(600,201)),1);
+  device.hardwareConcurrency=4;
+  assert.equal(await measure(small,small),1);
+  device.hardwareConcurrency=8;
+  delete device.deviceMemory;
+  assert.equal(await measure(small,small),1);
 });
 
 test('WebP conversion caps the width, preserves aspect and skips larger encodings',async t => {

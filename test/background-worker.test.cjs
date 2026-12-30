@@ -53,6 +53,23 @@ async function setup(options = {},Channel = MessageChannel) {
   return {self,worker,client,pages,messages,windows,send,dispatch,fetchEvent,setTabs:value => {tabs=value;}};
 }
 
+test('фоновое чтение готовит вторую страницу заранее и пишет снимки в исходном порядке',async()=>{
+  const first=Promise.withResolvers(), both=Promise.withResolvers(), seen=[];
+  const {fetchEvent,pages}=await setup({decode:async(response,n)=>{
+    seen.push(n);
+    if (seen.length===2) both.resolve();
+    if (n===1) await first.promise;
+    return response.blob();
+  }});
+  const task=fetchEvent('success',[4,3,2,1].map(n=>record(n)));
+  await both.promise;
+  assert.deepEqual(seen.sort(),[1,2]);
+  assert.equal(pages.size,0);
+  first.resolve();
+  await task;
+  assert.deepEqual([...pages.keys()],['book/1','book/2','book/3','book/4']);
+});
+
 test('a closed page can finish in order with one physical fetch per shared page',async () => {
   const env = await setup({peers:key => key === 'book/4' ? ['book/1'] : []});
   const {client,pages,fetchEvent,send} = env;
@@ -87,6 +104,26 @@ for (const [suffix,phase] of [['abort','paused'],['fail','error'],['success','er
     assert.equal(messages.at(-1).id,token);
   });
 }
+
+test('Chrome cancellation of a managed issue survives tab closure; Panel pause stays resumable',async()=>{
+  for (const paused of [false,true]) {
+    const {client,fetchEvent,setTabs} = await setup();
+    await client.remove(book.id);
+    const item = {...book,issueId:'1',smart:true};
+    await client.beginBackground(item,null,token,undefined,undefined,()=>true);
+    if (paused) await client.requestPause(token);
+    setTabs([]);
+    await fetchEvent('abort',[record(1)],token,'aborted');
+    await client.refresh();
+    const stopped = client.snapshot().items[0];
+    assert.equal(stopped.done,1);
+    assert.equal(stopped.status,paused ? 'paused' : 'error');
+    assert.equal(!!stopped.cancelled,!paused);
+    const resumed = await client.beginBackground(stopped,null,'panel-books-restarted');
+    assert.deepEqual(resumed.numbers,[2,3,4]);
+    assert.equal(client.snapshot().items[0].cancelled,undefined);
+  }
+});
 
 test('foreign events, request rewrites and non-catalog paths cannot populate a book',async () => {
   const {fetchEvent,pages,messages} = await setup();

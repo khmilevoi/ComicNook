@@ -80,39 +80,44 @@
       } catch { /* Retry on the next poll if storage is temporarily unavailable. */ }
       finally { reconnecting = false; schedule(); }
     }
-    async function start(item,existing,retryToken) {
+    async function start(item,existing,retryToken,onReserved,shouldStart) {
       if (starting || current()) throw Error('Уже идёт загрузка.');
+      starting = true;
+      try { return await transfer(item,existing,retryToken,onReserved,shouldStart); }
+      finally { starting = null; schedule(); }
+    }
+    async function transfer(item,existing,retryToken,onReserved,shouldStart) {
       let bg;
       try {
         bg = await manager();
         if (!bg?.fetch || !env.crypto.randomUUID ||
             !await ask(sw.controller,'panel:background:available')) bg = null;
       } catch { bg = null; }
-      if (!bg) return store.download(item,existing,retryToken);
+      if (shouldStart && !shouldStart()) return;
+      if (!bg) return store.download(item,existing,retryToken,onReserved,shouldStart);
       const token = 'panel-books-'+env.crypto.randomUUID();
       starting = token;
+      const job = await store.beginBackground(item,existing,token,retryToken,onReserved,shouldStart);
+      if (!job) return;
+      if (shouldStart && !shouldStart()) return store.finishBackground(token);
+      let registration;
       try {
-        const job = await store.beginBackground(item,existing,token,retryToken);
-        if (!job) return;
-        let registration;
-        try {
-          registration = await retry.register(env,bg,job,index);
-        } catch {
-          // A denied or unsupported Background Fetch must not strand the item.
-          if (!await store.finishBackground(token,'',!!retryToken)) return;
-          if (retryToken) {
-            const pending = store.snapshot().items.find(i => i.id === item.id)?.retry;
-            if (pending) return store.download(item,existing,pending.token);
-            return;
-          }
-          return store.download(item,existing);
+        registration = await retry.register(env,bg,job,index);
+      } catch {
+        // The reservation already ran onReserved. Never submit the same optional work again.
+        if (!await store.finishBackground(token,'',!!retryToken) || (shouldStart && !shouldStart())) return;
+        if (retryToken) {
+          const pending = store.snapshot().items.find(i => i.id === item.id)?.retry;
+          if (!pending) return;
+          retryToken = pending.token;
         }
-        if (current()?.token !== token) {
-          await registration.abort().catch(() => {});
-          return;
-        }
-        follow(registration);
-      } finally { starting = null; schedule(); }
+        return store.download(item,existing,retryToken,undefined,shouldStart);
+      }
+      if (current()?.token !== token || (shouldStart && !shouldStart())) {
+        await registration.abort().catch(() => {});
+        return;
+      }
+      follow(registration);
     }
     async function stop(id,erase = false) {
       const pending = store.snapshot().items?.find(i => i.id === id && i.status === 'waiting');
@@ -123,6 +128,7 @@
       const job = current();
       if (job?.id !== id) return erase ? store.remove(id) : store.cancel(id);
       const token = job.token;
+      if (stopping === token) return erase ? store.remove(id) : undefined;
       stopping = token;
       show(token,'stopping');
       try {

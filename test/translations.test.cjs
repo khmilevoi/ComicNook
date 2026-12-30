@@ -37,6 +37,85 @@ function library(translate = false) {
   return {api:create(store,env),env,item,requests,posts,data,saved,store};
 }
 
+test('ready JPEGs overlap by two, save in order and never revert a newer local revision',async()=>{
+  const {api,env,store,saved,data,posts} = library();
+  const revisions = new Map(), waiting = Promise.withResolvers(), overlap = Promise.withResolvers();
+  const fetch = env.fetch, started = [];
+  data.ready = [1,2,3,4];
+  data.revisions = {2:'2'.repeat(64)};
+  store.translationRevision = (_,n)=>revisions.get(n);
+  env.fetch = async (url,options)=>{
+    if (url.includes('?ids=')) return fetch(url,options);
+    assert.equal(options.method,undefined);
+    started.push(url);
+    if (url.endsWith('1.jpg')) await waiting.promise;
+    if (started.length===2) overlap.resolve();
+    return new Response('jpeg');
+  };
+  const running = api.sync();
+  await overlap.promise;
+  assert.deepEqual(started,['/api/translation/book/1.jpg','/api/translation/book/2.jpg?revision='+data.revisions[2]]);
+  assert.deepEqual([...saved],[]);
+  revisions.set(2,'f'.repeat(64));
+  waiting.resolve();
+  await running;
+  assert.deepEqual([...saved],[1,3,4]);
+  assert.deepEqual(posts,[]);
+});
+
+test('a live hidden tab finishes the confirmed batch but starts no new polls or paid work',async()=>{
+  const {api,env,item,data,saved,requests,posts} = library();
+  const original = env.fetch, started = Promise.withResolvers(), release = Promise.withResolvers();
+  env.document = {hidden:false};
+  data.ready = [1,2,3];
+  env.fetch = async (url,options)=>{
+    if (url.endsWith('1.jpg')) {
+      started.resolve();
+      await release.promise;
+      assert.equal(options.signal.aborted,false);
+    }
+    return original(url,options);
+  };
+  const running = api.sync();
+  await started.promise;
+  env.document.hidden = true;
+  api.refresh();
+  release.resolve();
+  await running;
+  await api.sync();
+  await api.smart({...item,smart:true},null,()=>true);
+  assert.deepEqual([...saved],[1,2,3]);
+  assert.deepEqual(requests,['/api/translation?ids=book','/api/translation/book/2.jpg',
+    '/api/translation/book/1.jpg','/api/translation/book/3.jpg']);
+  assert.deepEqual(posts,[]);
+});
+
+test('original transfer or offline transition abort ready JPEGs before committing them',async()=>{
+  for (const reason of ['original','offline']) {
+    const {api,env,store,saved,data,posts} = library();
+    const fetch = env.fetch, requests = [], started = Promise.withResolvers();
+    data.ready = [1,2,3,4];
+    env.fetch = async (url,options)=>{
+      if (url.includes('?ids=')) return fetch(url,options);
+      requests.push(options.signal);
+      if (requests.length===2) started.resolve();
+      return new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(Error('aborted')),{once:true}));
+    };
+    const running = api.sync();
+    await started.promise;
+    if (reason==='original') {
+      const current = store.snapshot();
+      store.snapshot = ()=>({...current,active:'another'});
+    } else env.navigator.onLine=false;
+    api.refresh();
+    await running;
+    assert.equal(requests.length,2);
+    assert.ok(requests.every(signal=>signal.aborted));
+    assert.equal(saved.size,0);
+    assert.deepEqual(posts,[]);
+  }
+});
+
 test('old and unmarked downloads only GET existing translations and resume on reconnect',async () => {
   const {api,env,requests,posts,data,saved} = library();
   env.navigator.onLine=false;
@@ -162,8 +241,8 @@ test('smart reservation queues only missing RU pages while the original is still
   assert.equal(requests.length,1);
 });
 
-test('smart work skips disabled servers, pinned arcs and cancelled or removed ranges',async () => {
-  for (const reason of ['disabled','pinned','cancelled','removed','paused']) {
+test('smart work skips disabled servers, pinned arcs and hidden, cancelled or removed ranges',async () => {
+  for (const reason of ['disabled','pinned','cancelled','removed','paused','hidden']) {
     const {api,env,item,posts} = library();
     item.smart=true;
     item.arc=reason==='pinned';
@@ -173,6 +252,7 @@ test('smart work skips disabled servers, pinned arcs and cancelled or removed ra
     env.fetch = async (...args) => {
       if (reason==='disabled') return Response.json({status:'disabled'},{status:503});
       if (reason==='cancelled') controller.abort();
+      if (reason==='hidden') env.document={hidden:true};
       if (reason==='removed') item.smart=false;
       if (reason==='paused') active=false;
       return original(...args);

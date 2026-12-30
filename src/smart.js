@@ -18,6 +18,7 @@ import { issueChoice } from './downloads.js';
       !open(i) && read({id:i.issueId}));
     const start = arcs.findIndex(arc => arc.key === previous)+1;
     const pending = new Set(), windowIds = new Set();
+    let cancelled;
     const groups = [...arcs.slice(start),...arcs.slice(0,start)].map(arc => {
       const smart = arc.mode === 'smart';
       const seen = new Set(), jobs = [];
@@ -29,6 +30,7 @@ import { issueChoice } from './downloads.js';
         seen.add(id);
         if (smart && !pinned.has(id)) windowIds.add(id);
         const existing = choice(id,items);
+        if (existing?.cancelled && existing.status==='error') cancelled ??= existing;
         if (!pending.has(id) && (!existing || ((existing.smart || existing.arc) &&
             existing.status !== 'ready' && existing.status !== 'error'))) {
           const {book,page:first,last} = source;
@@ -43,7 +45,9 @@ import { issueChoice } from './downloads.js';
     });
     // Rotate the starting arc after each transfer, even when the previous
     // transfer exhausted one group or satisfied several overlapping groups.
-    return {remove,promote,next:groups.find(jobs => jobs.length)?.[0],remaining:pending.size,windowIds};
+    if (cancelled) windowIds.clear();
+    const next = cancelled ? undefined : groups.find(jobs => jobs.length)?.[0];
+    return {remove,promote,next,remaining:pending.size,windowIds,pinned,cancelled};
   }
   if (typeof module !== 'undefined') {
     module.exports = {plan};
@@ -73,6 +77,7 @@ import { issueChoice } from './downloads.js';
     return book === item.bookId && page >= item.first && page <= item.last;
   }
   const queues = () => root.PanelArcs?.queues() || [];
+  const backgroundStatus = job => job.title+' · В фоне только этот выпуск. Для следующих оставь Panel открытым.';
   function refresh() {
     clearTimeout(timer);
     if (!loaded) return;
@@ -80,7 +85,20 @@ import { issueChoice } from './downloads.js';
     if (pauseButton) pauseButton.hidden = !arcs.length || paused;
     if (resumeButton) resumeButton.hidden = !arcs.length || !paused;
     if (running) dirty = true;
-    if (active && (paused || !arcs.some(arc => arc.key === active.key))) store.cancel(active.item.id);
+    const job = store.background?.();
+    if (active || job?.managed) {
+      // The settings can change while Chrome is reserving a transfer or after
+      // a reload. Only stop a managed issue, never a manually resumed copy.
+      const {windowIds,pinned} = plan(arcs,root.smartIsRead,bestCopy,store.snapshot().items,issueChoice,open);
+      const wanted = item => !paused && (pinned.has(item.issueId) || windowIds.has(item.issueId));
+      if (active && !wanted(active.item)) {
+        active.cancelled = true;
+        store.cancel(active.item.id);
+      }
+      if (job?.managed && !wanted(job)) {
+        root.PanelTransfers.stop(job.id).catch(error => notify(error.message));
+      }
+    }
     if (!arcs.length || paused) {
       status.textContent = arcs.length ? 'Загрузка арок приостановлена.' : '';
       return;
@@ -96,12 +114,16 @@ import { issueChoice } from './downloads.js';
       while (!paused && !dirty) {
         const state = store.snapshot();
         if (state.active) {
-          status.textContent = 'Ждём завершения загрузки.';
+          status.textContent = state.background?.managed ? backgroundStatus(state.background) : 'Ждём завершения загрузки.';
           return;
         }
         const arcs = queues();
         if (!arcs.length) return;
-        const {remove,promote,next,remaining} = plan(arcs,root.smartIsRead,bestCopy,state.items,issueChoice,open,previous);
+        const {remove,promote,next,remaining,cancelled} = plan(arcs,root.smartIsRead,bestCopy,state.items,issueChoice,open,previous);
+        if (cancelled) {
+          status.textContent = 'Загрузка арок остановлена. Нажми «Продолжить» у выпуска «'+cancelled.title+'».';
+          return;
+        }
         if (promote.size) {
           await store.pinArc(promote);
           continue;
@@ -130,13 +152,18 @@ import { issueChoice } from './downloads.js';
         active = next;
         const translate = item.smart && !item.status && root.PanelTranslations
           ? (entry,signal) => root.PanelTranslations.smart(entry,signal,() =>
-              windowIds().has(item.issueId))
+              !next.cancelled && windowIds().has(item.issueId))
           : undefined;
-        await store.download(item,items => issueChoice(item.issueId,items),retryToken,translate);
+        const start = root.PanelTransfers?.start || store.download;
+        await start(item,items => issueChoice(item.issueId,items),retryToken,translate,
+          () => !paused && !next.cancelled);
+        if (next.cancelled) return;
         previous = next.key;
         retryToken = undefined;
         active = null;
-        if (store.snapshot().items.find(i => i.id === item.id)?.status !== 'ready') return;
+        const updated = store.snapshot();
+        if (updated.background?.managed) status.textContent = backgroundStatus(updated.background);
+        if (updated.items.find(i => i.id === item.id)?.status !== 'ready') return;
       }
     } catch (error) {
       if (!paused && store.snapshot().items.some(i => i.id === active?.item.id && i.retry)) {

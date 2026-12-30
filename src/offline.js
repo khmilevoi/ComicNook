@@ -174,23 +174,66 @@
     return result;
   }
 
-  async function decodePage(response,n,revision) {
+  // Декодер работает и в окне, и в service worker. Разрешаем второй холст
+  // только для небольших обычных JPEG с известным размером до декодирования.
+  function canPair(buffer) {
+    if (!(root.navigator?.hardwareConcurrency>=6 && root.navigator?.deviceMemory>=8) ||
+        !buffer || buffer.byteLength>4*1024**2) return false;
+    const bytes = new Uint8Array(buffer,0,Math.min(buffer.byteLength,65536));
+    if (bytes[0]!==255 || bytes[1]!==216) return false;
+    for (let i=2;i+4<=bytes.length;) {
+      if (bytes[i]!==255) return false;
+      const marker = bytes[i+1], length = bytes[i+2]*256+bytes[i+3];
+      if (length<2 || i+2+length>bytes.length) return false;
+      if (marker===192 || marker===194) {
+        if (length<11 || bytes[i+4]!==8) return false;
+        const height = bytes[i+5]*256+bytes[i+6], width = bytes[i+7]*256+bytes[i+8];
+        return width>0 && height>0 && width*height<=4000000;
+      }
+      if (marker!==219 && marker!==196 && marker!==254 && (marker<224 || marker>239)) return false;
+      i += length+2;
+    }
+    return false;
+  }
+  const encoders = [];
+  let slots = 2;
+  function pump() {
+    while (encoders.length && encoders[0].cost<=slots) {
+      const {cost,resolve} = encoders.shift();
+      slots -= cost;
+      resolve();
+    }
+  }
+  async function encode(blob,pair,signal) {
+    const cost = pair ? 1 : 2;
+    await new Promise(resolve => { encoders.push({cost,resolve}); pump(); });
+    try {
+      signal?.throwIfAborted();
+      return await compress(blob);
+    } finally { slots += cost; pump(); }
+  }
+  async function decodePage(response,n,revision,signal) {
     if (!response.redirected && [500,502,503,504].includes(response.status)) throw new NetworkError();
     if (response.status !== 200 || response.redirected ||
         !/^image\/jpeg\b/i.test(response.headers.get('Content-Type'))) {
       throw new DownloadError('Не удалось получить страницу '+n+'. Проверь доступ к библиотеке.');
     }
+    if (Number(response.headers.get('Content-Length'))>25*1024**2) {
+      throw new DownloadError('Неверный размер страницы '+n+'.');
+    }
     const blob = await response.blob();
     if (!blob.size || blob.size > 25*1024**2) throw new DownloadError('Неверный размер страницы '+n+'.');
-    let hex;
+    let hex, pair = false;
     if (revision || root.crypto?.subtle) {
-      const digest = await root.crypto.subtle.digest('SHA-256',await blob.arrayBuffer());
+      const bytes = await blob.arrayBuffer();
+      pair = canPair(bytes);
+      const digest = await root.crypto.subtle.digest('SHA-256',bytes);
       hex = Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
       if (revision && hex!==revision) throw new DownloadError('Не совпала контрольная сумма перевода.');
     }
     // A codec exception (including TypeError) is not a broken connection.
     try {
-      const saved = await compress(blob);
+      const saved = await encode(blob,pair,signal);
       if (!revision && hex) originalHashes.set(saved,hex);
       return saved;
     }
@@ -206,7 +249,7 @@
       const response = await fetch('library/'+pageKey(bookId,n)+'.jpg',{
         cache:'no-store',redirect:'manual',signal:request.signal
       });
-      return await decodePage(response,n);
+      return await decodePage(response,n,undefined,signal);
     } catch (error) {
       if (request.signal.aborted && !signal.aborted) throw new NetworkError();
       throw error;
@@ -214,6 +257,56 @@
       clearTimeout(timeout);
       signal.removeEventListener('abort',abort);
     }
+  }
+
+  // take вызывают в порядке исходного списка. Окно сдвигается только после
+  // обработки предыдущей страницы. Поздние ошибки не становятся unhandled.
+  function prefetch(numbers,load,signal,depth=3) {
+    const jobs = new Map();
+    let cursor = 0, end = 0, limit = numbers.length;
+    function stop(from=0) {
+      limit = Math.min(limit,from);
+      for (const [i,job] of jobs) if (i>=limit) {
+        job.controller.abort();
+        jobs.delete(i);
+      }
+    }
+    async function take(n) {
+      signal?.throwIfAborted();
+      const position = numbers.indexOf(n,cursor);
+      // При удалении источника из другой вкладки запланированная ссылка
+      // может снова потребовать загрузки оригинала.
+      if (position<0) return load(n,signal);
+      while (cursor<position) {
+        jobs.get(cursor)?.controller.abort();
+        jobs.delete(cursor++);
+      }
+      // Пропущенная страница могла получить ссылку уже после ошибки её GET.
+      // Следующий нужный хвост в таком случае был отменён, откроем его заново.
+      if (position>=limit) {
+        limit = numbers.length;
+        end = position;
+      }
+      end = Math.max(end,position);
+      while (end<limit && end<position+depth) {
+        const i = end++, controller = new AbortController();
+        const request = signal ? AbortSignal.any([signal,controller.signal]) : controller.signal;
+        const result = Promise.resolve().then(()=>{
+          request.throwIfAborted();
+          return load(numbers[i],request);
+        })
+          .then(value=>({value}),error=>{
+            if (!request.aborted) stop(i+1);
+            return {error};
+          });
+        jobs.set(i,{controller,result});
+      }
+      const outcome = await jobs.get(position).result;
+      jobs.delete(cursor++);
+      if ('error' in outcome) throw outcome.error;
+      return outcome.value;
+    }
+    return {take,stop:()=>stop()};
   }
 
   function create({start,load = loadPage,decode = decodePage,estimate,cover,exclusive,announce,supported = true,maxBytes = limit,
@@ -374,6 +467,7 @@
         previous.revision = revision;
         delete previous.retry;
         delete previous.error;
+        delete previous.cancelled;
       }
       return {attempt,created:!previous};
     }
@@ -466,15 +560,17 @@
         }
       });
     }
-    async function storeTranslation(bookId,n,response,revision,token) {
-      if (!await ready || !has(bookId,n)) return;
+    async function storeTranslation(bookId,n,response,revision,token,signal) {
+      if (!await ready || !has(bookId,n) || signal?.aborted) return;
       const previous = translationRevision(bookId,n);
       if (translated(bookId,n) && (!revision || previous===revision)) return;
-      const blob = await decode(response,n,revision);
+      const blob = await decode(response,n,revision,signal);
+      if (signal?.aborted) return;
       const boxes = readDialogues(response);
       await space();
       let added = 0, saved = false;
       await commit((data,pages) => {
+        if (signal?.aborted) return;
         const key = ruKey(bookId,n);
         if (token && targetFor(data,physical(data,pageKey(bookId,n)))?.token!==token) return;
         if ((data.sizes.has(key) && !revision) || data.revisions?.get(key)!==previous ||
@@ -495,7 +591,7 @@
       }
     }
 
-    async function beginBackground(input,existing,token,retryToken) {
+    async function beginBackground(input,existing,token,retryToken,onReserved,shouldStart) {
       const item = requestInfo(input);
       if (!await ready) throw new Error(error);
       if (active) throw new DownloadError(busy);
@@ -505,8 +601,10 @@
       const run = async () => {
         await Promise.all([checkSupport(),space()]);
         failures.delete(item.id);
+        let reservation;
         await commit(data => {
-          const reservation = reserveItem(data,item,existing,retryToken,token);
+          if (shouldStart?.()===false) return;
+          reservation = reserveItem(data,item,existing,retryToken,token);
           if (!reservation) return;
           // Create references to existing sources immediately. Within a batch
           // defer links until the source blob itself is durably written.
@@ -521,8 +619,10 @@
           if (!numbers.length) return;
           if (used(data) >= maxBytes || free <= 0) throw Object.assign(new DownloadError(noSpace),{code:'STORAGE'});
           const startedAt = Date.now();
-          data.background = {...item,token,numbers,pending,startedAt,updatedAt:startedAt,attempt:reservation.attempt};
+          data.background = {...item,token,numbers,pending,startedAt,updatedAt:startedAt,
+            attempt:reservation.attempt,...(shouldStart && {managed:true})};
         });
+        if (reservation?.created && onReserved) Promise.resolve().then(()=>onReserved(item)).catch(()=>{});
         if (state.background?.token === token) cover?.(item.bookId);
         announce?.();
         return state.background?.token === token ? background() : null;
@@ -534,19 +634,28 @@
       }
     }
 
-    async function storeBackground(token,n,response) {
+    async function prepareBackground(token,n,response,signal) {
       if (!token || !await ready) return false;
       if (state.background?.token !== token) await refresh();
       const task = state.background;
       if (task?.token !== token || !task.numbers.includes(n) || has(task.bookId,n)) return false;
       const key = pageKey(task.bookId,n);
       let blob;
-      try { blob = await decode(response,n); }
+      try { blob = await decode(response,n,undefined,signal); }
       catch (err) {
         const invalid = new DownloadError(message(err,'Повреждена страница '+n+'.'));
         invalid.code = 'PAGE';
         throw invalid;
       }
+      return () => commitBackground(token,n,key,blob);
+    }
+
+    async function storeBackground(token,n,response) {
+      const write = await prepareBackground(token,n,response);
+      return write && write();
+    }
+
+    async function commitBackground(token,n,key,blob) {
       let added = 0;
       try {
         await space();
@@ -590,7 +699,7 @@
       return changed;
     }
 
-    async function finishBackground(token,reason = '',retry = false) {
+    async function finishBackground(token,reason = '',retry = false,cancelled = false) {
       if (!token || !await ready) return false;
       let changed = false;
       await commit(data => {
@@ -599,7 +708,10 @@
         if (entry && !data.background.pauseRequested &&
             data.background.numbers.some(n => !present(data,pageKey(entry.bookId,n)))) {
           if (retry) waitForNetwork(entry,data.background.attempt || 0);
-          else if (reason) entry.error = String(reason).slice(0,250);
+          else if (reason) {
+            entry.error = String(reason).slice(0,250);
+            if (cancelled && data.background.managed) entry.cancelled = true;
+          }
         }
         delete data.background;
         changed = true;
@@ -608,11 +720,14 @@
       return changed;
     }
 
-    async function save(item,signal,existing,retryToken,revision,onReserved) {
+    async function save(item,signal,existing,retryToken,revision,onReserved,shouldStart) {
       let reservation;
       await checkSupport();
       if (signal.aborted) return;
-      await commit(data => { reservation = reserveItem(data,item,existing,retryToken,revision); });
+      await commit(data => {
+        if (!signal.aborted && shouldStart?.()!==false)
+          reservation = reserveItem(data,item,existing,retryToken,revision);
+      });
       if (!reservation) return false;
       // Only the tab which created the range may start its optional work.
       // A slow or unavailable translation server must never delay the JPEGs.
@@ -632,49 +747,54 @@
         (data.aliases ??= new Map()).set(key,peer);
         return true;
       }
+      const numbers = [];
+      scan(state,item,null,n=>numbers.push(n));
+      const queue = prefetch(numbers,(n,request)=>load(item.bookId,n,request),signal);
       let written = 0;
-      for (let n=item.first;n<=item.last;n++) {
-        if (signal.aborted) return;
-        const key = pageKey(item.bookId,n);
-        if (present(state,key)) continue;
-        if (match(state,key,false) || (item.reuse && match(state,key,true))) {
-          await commit(data => {
+      try {
+        for (let n=item.first;n<=item.last;n++) {
+          if (signal.aborted) return;
+          const key = pageKey(item.bookId,n);
+          if (present(state,key)) continue;
+          if (match(state,key,false) || (item.reuse && match(state,key,true))) {
+            await commit(data => {
+              if (signal.aborted || present(data,key)) return;
+              ensureActive(data);
+              link(data,key);
+            });
+            if (signal.aborted) return;
+            if (present(state,key)) continue;
+          }
+          if (free <= 0 || used(state) >= maxBytes) throw new DownloadError(noSpace);
+          let blob;
+          try { blob = await queue.take(n); }
+          catch (err) {
+            if (signal.aborted) return;
+            // Only a failed network read can opt an item into automatic retries.
+            // Quota, compression, metadata and user errors remain manual.
+            if (!(err instanceof NetworkError || err instanceof TypeError ||
+                err?.name === 'NetworkError' || err?.name === 'TimeoutError')) throw err;
+            await commit(data => {
+              const entry = data.items.find(x => x.id === item.id);
+              if (!signal.aborted && entry?.revision === revision) waitForNetwork(entry,reservation.attempt);
+            });
+            throw new NetworkError();
+          }
+          if (signal.aborted) return;
+          let added = 0;
+          await commit((data,pages) => {
             if (signal.aborted || present(data,key)) return;
             ensureActive(data);
-            link(data,key);
-          });
-          if (signal.aborted) return;
-          if (present(state,key)) continue;
+            if (link(data,key)) return;
+            storePage(data,pages,key,blob);
+            added = blob.size;
+          },() => { free -= added; });
+          if (++written % 10 === 0) await space(true);
         }
-        if (free <= 0 || used(state) >= maxBytes) throw new DownloadError(noSpace);
-        let blob;
-        try { blob = await load(item.bookId,n,signal); }
-        catch (err) {
-          if (signal.aborted) return;
-          // Only a failed network read can opt an item into automatic retries.
-          // Quota, compression, metadata and user errors remain manual.
-          if (!(err instanceof NetworkError || err instanceof TypeError ||
-              err?.name === 'NetworkError' || err?.name === 'TimeoutError')) throw err;
-          await commit(data => {
-            const entry = data.items.find(x => x.id === item.id);
-            if (!signal.aborted && entry?.revision === revision) waitForNetwork(entry,reservation.attempt);
-          });
-          throw new NetworkError();
-        }
-        if (signal.aborted) return;
-        let added = 0;
-        await commit((data,pages) => {
-          if (signal.aborted || present(data,key)) return;
-          ensureActive(data);
-          if (link(data,key)) return;
-          storePage(data,pages,key,blob);
-          added = blob.size;
-        },() => { free -= added; });
-        if (++written % 10 === 0) await space(true);
-      }
+      } finally { queue.stop(); }
       return true;
     }
-    async function download(input,existing,retryToken,onReserved) {
+    async function download(input,existing,retryToken,onReserved,shouldStart) {
       const item = requestInfo(input);
       if (!await ready) throw new Error(error);
       if (active) throw new Error(busy);
@@ -686,7 +806,7 @@
       failures.delete(item.id);
       notify();
       try {
-        const run = () => save(item,controller.signal,existing,retryToken,revision,onReserved);
+        const run = () => save(item,controller.signal,existing,retryToken,revision,onReserved,shouldStart);
         return await (exclusive ? exclusive(run) : run());
       } catch (err) {
         const entry = state.items.find(x => x.id === item.id && x.revision === revision);
@@ -785,15 +905,15 @@
         throw new Error(message(err,'Не удалось удалить загрузку.'));
       }
     }
-    return {ready,snapshot,subscribe,download,cancel,pauseRetry,remove,has,refresh,plan,pinArc,coverURL,
+    return {ready,snapshot,subscribe,download,cancel,pauseRetry,remove,has,refresh,plan,pinArc,coverURL,prefetch,
       translated,translationRevision,translationDialogues,readDialogues,storeTranslation,
       validateDialogues,pageDialogues,storePageDialogues,
       panelVersion,validatePanels,panelTarget,pagePanels,missingPanels,storePagePanels,
-      background,beginBackground,storeBackground,requestPause,finishBackground};
+      background,beginBackground,prepareBackground,storeBackground,requestPause,finishBackground};
   }
 
   if (typeof module !== 'undefined') {
-    module.exports = {create,compress,loadPage,decodePage};
+    module.exports = {create,compress,loadPage,decodePage,prefetch};
     return;
   }
   const nav = root.navigator;

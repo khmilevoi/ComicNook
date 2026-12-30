@@ -17,8 +17,18 @@ async function savedPages(page) {
       });
     const db = await read(indexedDB.open('panel-offline-v1'));
     try {
-      const pages = db.transaction('pages').objectStore('pages');
-      const [keys, images] = await Promise.all([read(pages.getAllKeys()), read(pages.getAll())]);
+      const tx = db.transaction(['pages', 'metadata']);
+      const pages = tx.objectStore('pages');
+      const [keys, images, library] = await Promise.all([
+        read(pages.getAllKeys()),
+        read(pages.getAll()),
+        read(tx.objectStore('metadata').get('library')),
+      ]);
+      // IndexedDB сортирует ключи. Реальный порядок записи хранит Map в той же транзакции.
+      const order = [...library.sizes.keys()];
+      if (order.length !== keys.length || keys.some((key, index) => order[index] !== key)) {
+        throw Error('Страницы сохранены не по порядку');
+      }
       return Promise.all(
         images.map(async (image, i) => ({
           key: keys[i],
@@ -84,21 +94,25 @@ test('Пауза, перезагрузка и продолжение без по
   context,
   origin,
 }) => {
+  const first = Promise.withResolvers();
   const release = Promise.withResolvers();
+  let initial = true;
   const resumed = Promise.withResolvers();
   const nextPage = Promise.withResolvers();
-  const { count, numbers, requests } = await openBook(
-    { page, context, origin },
-    async (n, index) => {
-      if (n === 3 && index === 3) await release.promise;
-      if (n === 5) await resumed.promise;
-      if (n === 6) await nextPage.promise;
-    },
-  );
+  const { count, numbers, requests } = await openBook({ page, context, origin }, async (n) => {
+    if (n === 1) await first.promise;
+    if (n === 3 && initial) await release.promise;
+    if (n === 5 && !initial) await resumed.promise;
+    if (n === 6) await nextPage.promise;
+  });
   const list = page.locator('#downloadList');
   const resume = list.getByRole('button', { name: 'Продолжить' });
   try {
+    // Вторая страница отвечает раньше первой. До записи первой окно не расширяется.
     await expect.poll(() => requests).toEqual([1, 2, 3]);
+    expect(await savedPages(page)).toEqual([]);
+    first.resolve();
+    await expect.poll(() => requests).toEqual([1, 2, 3, 4, 5]);
     await expect(list).toContainText('Загрузка · 2 из ' + count + ' стр.');
     await expect(list.getByRole('progressbar')).toHaveJSProperty('value', 2);
     await panelSnapshot(page, 'downloading');
@@ -107,6 +121,7 @@ test('Пауза, перезагрузка и продолжение без по
     await expect(resume).toBeEnabled();
     await panelSnapshot(page, 'paused');
   } finally {
+    first.resolve();
     release.resolve();
   }
   const partial = await savedPages(page);
@@ -118,7 +133,8 @@ test('Пауза, перезагрузка и продолжение без по
   await expect(list).toContainText('Пауза · 2 из ' + count + ' стр.');
   await expect(resume).toBeEnabled();
   expect(await savedPages(page)).toEqual(partial);
-  expect(requests).toEqual([1, 2, 3]);
+  expect(requests).toEqual([1, 2, 3, 4, 5]);
+  initial = false;
   try {
     await resume.click();
     await expect(list).toContainText('Загрузка · 4 из ' + count + ' стр.');
@@ -138,7 +154,7 @@ test('Пауза, перезагрузка и продолжение без по
   }
   await expect(list).toContainText('Скачано · ' + count + ' стр.');
   await expect(list.getByRole('link', { name: 'Читать · Орбита' })).toBeVisible();
-  expect(requests).toEqual([1, 2, 3, ...numbers.slice(2)]);
+  expect(requests).toEqual([1, 2, 3, 4, 5, ...numbers.slice(2)]);
   const complete = await savedPages(page);
   expect(complete.map((entry) => entry.key)).toEqual(numbers.map((n) => 'orbit/' + n));
   expect(complete.slice(0, 2)).toEqual(partial);
@@ -154,23 +170,35 @@ test('Ошибка страницы, повтор, отмена удаления
   context,
   origin,
 }) => {
-  const { count, numbers, requests } = await openBook(
-    { page, context, origin },
-    (n, index) => n === 3 && index === 3,
-  );
+  const fail = Promise.withResolvers();
+  let failed = false;
+  const { count, numbers, requests } = await openBook({ page, context, origin }, async (n) => {
+    if (n !== 3 || failed) return false;
+    failed = true;
+    await fail.promise;
+    return true;
+  });
+  try {
+    await expect.poll(() => requests).toEqual([1, 2, 3, 4, 5]);
+  } finally {
+    fail.resolve();
+  }
   const list = page.locator('#downloadList');
   await expect(list).toContainText('Ошибка · 2 из ' + count + ' стр.');
   await expect(list).toContainText('Не удалось получить страницу 3.');
+  const partial = await savedPages(page);
+  expect(partial.map((entry) => entry.key)).toEqual(['orbit/1', 'orbit/2']);
   const resume = list.getByRole('button', { name: 'Продолжить' });
   await expect(resume).toBeEnabled();
   await panelSnapshot(page, 'error');
   await resume.click();
   await expect(list).toContainText('Скачано · ' + count + ' стр.');
-  expect(requests).toEqual([1, 2, 3, ...numbers.slice(2)]);
+  expect(requests).toEqual([1, 2, 3, 4, 5, ...numbers.slice(2)]);
 
   const erase = list.getByRole('button', { name: 'Удалить' });
   const stored = await savedPages(page);
   expect(stored).toHaveLength(count);
+  expect(stored.slice(0, 2)).toEqual(partial);
   for (const accept of [false, true]) {
     const prompt = page.waitForEvent('dialog');
     const click = erase.click();
@@ -230,6 +258,9 @@ test('Остановка и возобновление перевода книг
   page.once('dialog', (dialog) => dialog.accept());
   await resume.click();
   await expect(list).toContainText('Готовим перевод');
-  expect(changes).toEqual([{ id: 'orbit', paused: true }, { id: 'orbit', paused: false }]);
+  expect(changes).toEqual([
+    { id: 'orbit', paused: true },
+    { id: 'orbit', paused: false },
+  ]);
   expect(await savedPages(page)).toEqual(original);
 });

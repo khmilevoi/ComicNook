@@ -58,7 +58,20 @@ In Android Chrome, open your server over HTTPS and install Panel from **Загр
 - **По пять** keeps up to five unread issues per active arc. Once the final page loads and you leave the issue, Panel can remove its automatic copy and refill the queue.
 - **Целиком** saves every available issue, including ones you have read. These copies remain until you remove them in **Загрузки**.
 
-Keep Panel open and connected to the library for automatic downloads. For a manually selected book or issue, **Можно свернуть Panel** means Chrome can handle the transfer in the background. Wait for **Скачано** before disconnecting. A paused queue needs **Продолжить** to resume.
+Когда в загрузках появляется **Можно свернуть Panel**, Chrome принял передачу текущей
+книги или выпуска. В режимах **По пять** и **Целиком** следующий выпуск выбирает
+открытое приложение. Если закрыли вкладку, вернитесь в Panel для продолжения очереди.
+Если фоновая передача недоступна, оставьте Panel открытым. Перед отключением от сети
+дождитесь отметки **Скачано**. После паузы нажмите **Продолжить**.
+
+При загрузке во вкладке Panel запрашивает до трёх страниц одновременно. На устройствах
+с достаточным запасом памяти и процессорных ядер Panel может сжимать две страницы
+параллельно. Запись идёт по порядку, чтобы после обрыва продолжить с пропущенной
+страницы. Скоростью сетевой передачи в режиме Background Fetch управляет браузер.
+
+Готовые переводы скачиваются по два, когда загрузка оригиналов закончилась.
+Если свернуть Panel, уже начатая партия переводов может завершиться, пока браузер
+оставляет вкладку активной. Для получения новых переводов вернитесь к читалке.
 
 Panel stores pages in IndexedDB and caches the interface, index and thumbnails separately. It limits saved pages to 1 GiB and reserves 32 MiB when the browser reports a storage quota. Shared pages count once. Browser cleanup can erase offline data, so test the book in airplane mode before leaving home.
 

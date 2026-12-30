@@ -1,4 +1,4 @@
-import { renderConfirmRemoval } from './confirm-removal.tsx';
+import { createConfirmRemoval } from './confirm-removal.tsx';
 import { renderEditor } from './editor.tsx';
 import { renderBookActions } from './book-actions.tsx';
 import { profile } from './profile.js';
@@ -214,18 +214,11 @@ function options(book) {
   actions.showModal();
 }
 
-function confirmRemoval(book) {
-  const dialog = $('#confirm');
-  renderConfirmRemoval(dialog, {
-    title:book.title,
-    onCancel:() => dialog.close(),
-    onRemove() {
-      state.books = state.books.filter(b => b.id !== book.id);
-      update(dialog,'Выпуск удалён из библиотеки');
-    }
-  });
-  dialog.showModal();
-}
+const removalDialog = $('#confirm');
+const confirmRemoval = createConfirmRemoval(removalDialog, id => {
+  state.books = state.books.filter(book => book.id !== id);
+  update(removalDialog,'Выпуск удалён из библиотеки');
+});
 
 const editor = $('#editor');
 function edit(book = null) {

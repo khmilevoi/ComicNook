@@ -76,4 +76,4 @@ const jsx = {
   },
 };
 
-module.exports = { component, jsx };
+module.exports = { component, core, jsx };

@@ -1,7 +1,7 @@
 import { volumeGroups } from '../app/profile.js';
 import { $ } from '../shared/dom.js';
 import { group, localTab, options, persist, render, russian, series, state } from '../app/app.js';
-import { arcTree } from '../arcs/arcs.js';
+import { arcTree } from '../arcs/arcs';
 import { activeQueueForIssue, arcReadingOrder } from '../arcs/arc-view.js';
 import { bestCopy, chaptersByBook, chapterURL, libraryIssues, marvelURL,
   mediaType, mostRecent, shelfVolumes, showContents, volumeFor, wholeBookForIssue } from '../books/editions.js';

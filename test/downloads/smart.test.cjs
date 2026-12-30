@@ -1,10 +1,17 @@
 const {scriptSource} = require('../../tools/script-source.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {plan} = require('node:vm').runInNewContext(scriptSource('downloads/smart')+';module.exports',{module:{},Set});
+const {core} = require('../helpers/component.cjs');
 const {create} = require('../../src/offline/offline.js');
 const {create:transfers} = require('../../src/offline/background.js');
 const {runInNewContext} = require('node:vm');
+const source = scriptSource('downloads/smart');
+const plan = runInNewContext(source+';plan',{Set});
+
+function installSmart(context) {
+  const {action,atom,bind,wrap} = core;
+  runInNewContext(source,Object.assign(context,{action,atom,bind,wrap}));
+}
 
 const arc = (key,mode,ids,cursor = 0) => ({key,title:key,mode,cursor,
   books:ids.split('').map(id => ({id,title:'№'+id}))});
@@ -18,6 +25,45 @@ const decide = (arcs,items,previous) => plan(arcs,read,copy,items,choice,item =>
 function downloadPanel(offline = false) {
   return {offline,setSmartControls(state) { this.smart = state; }};
 }
+
+test('пауза из другой вкладки, очистка настроек и недоступное хранилище', () => {
+  const key = 'panel-arcs-paused-v1';
+  const panel = downloadPanel(), events = {}, notices = [];
+  let saved = '1', task;
+  const context = {
+    PanelOffline:{subscribe(){},snapshot:()=>({items:[]})},
+    PanelDownloads:panel,PanelArcs:{queues:()=>[arc('a','smart','6')]},
+    smartIsRead:read,bestCopy:copy,issueChoice:choice,
+    localStorage:{
+      getItem(name) { return name === key ? saved : null; },
+      setItem() { throw Error('denied'); }
+    },
+    notify:message=>notices.push(message),
+    addEventListener:(name,fn)=>events[name]=fn,
+    setTimeout:fn=>task=fn,clearTimeout:()=>task=null
+  };
+  installSmart(context);
+  const api = context.PanelSmart;
+  api.libraryReady();
+  assert.equal(panel.smart.paused,true);
+  assert.equal(task,null);
+  saved = null;
+  events.storage({key:'other'});
+  assert.equal(panel.smart.paused,true);
+  events.storage({key:null});
+  assert.equal(panel.smart.paused,false);
+  assert.deepEqual([...api.windowIds()],['6']);
+  assert.equal(typeof task,'function');
+  saved = '1';
+  events.storage({key});
+  assert.equal(api.windowIds().size,0);
+  assert.equal(task,null);
+  assert.deepEqual(notices,[]);
+  panel.smart.resume();
+  assert.equal(panel.smart.paused,false);
+  assert.equal(typeof task,'function');
+  assert.deepEqual(notices,['Настройки загрузок действуют до закрытия страницы.']);
+});
 
 async function nativeArc(mode,{reject,gate,translations}={}) {
   const data = {items:[],sizes:new Map()}, registered = [], translated = [], aborted = [], loaded = [];
@@ -56,7 +102,7 @@ async function nativeArc(mode,{reject,gate,translations}={}) {
     localStorage:{getItem:()=>null,setItem(){}},addEventListener(){},dispatchEvent(){},
     setTimeout:fn=>task=fn,clearTimeout:()=>task=null
   };
-  runInNewContext(scriptSource('downloads/smart'),context);
+  installSmart(context);
   const api = context.PanelSmart;
   api.libraryReady();
   return {api,store,registered,translated,aborted,loaded,panel:context.PanelDownloads,
@@ -239,7 +285,7 @@ test('a waiting arc needs a current retry token and an enabled queue, errors rem
     addEventListener(){},dispatchEvent(){},
     setTimeout:fn => task = fn,clearTimeout:() => task = null
   };
-  runInNewContext(scriptSource('downloads/smart'),context);
+  installSmart(context);
   const api = context.PanelSmart;
   api.libraryReady();
   await task();
@@ -283,7 +329,7 @@ test('startup gate, offline delay, automatic replenishment, pause and explicit r
     addEventListener:(event,fn) => events[event] = fn,
     setTimeout:fn => task = fn, clearTimeout:() => task = null
   };
-  runInNewContext(scriptSource('downloads/smart'),context);
+  installSmart(context);
   context.PanelSmart.refresh();
   const panel = context.PanelDownloads;
   assert.equal(panel.smart,undefined);

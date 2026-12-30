@@ -9,4 +9,4 @@ import './analysis/analysis.js';
 import './translation/translations.js';
 import './reader/reader.js';
 import './downloads/downloads.js';
-import './downloads/smart.js';
+import './downloads/smart';

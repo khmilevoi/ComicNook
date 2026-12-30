@@ -55,7 +55,7 @@ interface PanelProps {
   help: string;
 }
 
-interface SmartControls {
+export interface SmartControls {
   enabled: boolean;
   paused: boolean;
   status: string;

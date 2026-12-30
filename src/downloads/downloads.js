@@ -1,7 +1,7 @@
 import { renderReuseDialog } from './reuse-dialog.tsx';
 import { layoutQueue } from '../translation/jev.js';
 import { renderDownloadPanel } from './download-panel.tsx';
-import { issueOnlyIds } from '../arcs/book-arcs.js';
+import { issueOnlyIds } from '../arcs/book-arcs';
 import { $, $$ } from '../shared/dom.js';
 import { backgroundProgress, bytes, launchLabel, panelNotice, statusLine } from './download-presentation.ts';
 import { localBooks, localTab, render, series, showDownloads, syncState } from '../app/app.js';

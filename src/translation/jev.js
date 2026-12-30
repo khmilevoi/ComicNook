@@ -1,4 +1,4 @@
-import { editorialLayout, createEditorialStore } from './editorial.js';
+import { editorialLayout, createEditorialStore } from './editorial';
 
 // Both readers and downloads request the physical JPEG. A visible reader
 // can join a saved page's job, but leaving the reader must not cancel it.

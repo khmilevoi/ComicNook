@@ -212,7 +212,7 @@ test('standalone arcs cover 25 whole books once without changing reading guide o
 
 test('switching editions preserves the bookmark and queues only one version of volume one', () => {
   const {arcs,bestCopy,isRead} = standaloneLibrary();
-  const {plan} = runInNewContext(scriptSource('downloads/smart')+';module.exports',{module:{}});
+  const plan = runInNewContext(scriptSource('downloads/smart')+';plan');
   const main = 'local:polar', deluxe = main+'-collected';
   const queue = () => {
     const queues = arcs.queues();
@@ -239,7 +239,7 @@ test('switching editions preserves the bookmark and queues only one version of v
 
 test('a standalone arc resumes inside a book and advances its five-book download window', () => {
   const {arcs,bestCopy,isRead} = standaloneLibrary();
-  const {plan} = runInNewContext(scriptSource('downloads/smart')+';module.exports',{module:{}});
+  const plan = runInNewContext(scriptSource('downloads/smart')+';plan');
   const jobs = () => plan(arcs.queues(),isRead,bestCopy,[],() => null,() => false);
   const key = 'local:city';
   arcs.start(key,'smart');

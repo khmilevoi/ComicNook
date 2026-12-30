@@ -1,6 +1,6 @@
 import { notify, state } from '../app/app.js';
-import { arcTree, extendedArc, routesFor, readingTree } from './arcs.js';
-import { wholeBookIds, routeGroups, routeByKey, routeEdition } from './book-arcs.js';
+import { arcTree, extendedArc, routesFor, readingTree } from './arcs';
+import { wholeBookIds, routeGroups, routeByKey, routeEdition } from './book-arcs';
 import { guideConfig } from '../app/profile.js';
 import { bestCopy, libraryIssues, marvelURL } from '../books/editions.js';
 

@@ -2,7 +2,7 @@ import { createConfirmRemoval } from '../books/confirm-removal.tsx';
 import { renderEditor } from '../books/editor.tsx';
 import { renderBookActions } from '../books/book-actions.tsx';
 import { profile } from './profile.js';
-import { issueOnlyIds } from '../arcs/book-arcs.js';
+import { issueOnlyIds } from '../arcs/book-arcs';
 import { bestCopy, chaptersByBook, editionActions } from '../books/editions.js';
 import { bookCard, clearSavedFilter, localBooksForShelf, rememberIssue, resumeModel, savedOnly, shelfCover, toggleSavedFilter } from '../library/shelf.js';
 import { renderArcs, resetArcs } from '../arcs/arc-view.js';

@@ -1,7 +1,7 @@
 import { mountReaderSettings } from './reader-settings.tsx';
 import { mountReader } from './reader-view.tsx';
 import { $, closeOnBackdrop } from '../shared/dom.js';
-import { issueOnlyIds } from '../arcs/book-arcs.js';
+import { issueOnlyIds } from '../arcs/book-arcs';
 import { validArc } from '../arcs/arc-metadata.js';
 import { layoutQueue } from '../translation/jev.js';
 import { localBooks, localTab, notify, persist, progressSync, render, restoreLocal, selectLocal, setLocalBooks, setProgressSync, setSyncState, state } from '../app/app.js';

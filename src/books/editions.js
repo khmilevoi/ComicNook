@@ -1,5 +1,5 @@
 import { profile, volumeGroups } from '../app/profile.js';
-import { wholeBookIds, issueOnlyIds, connectBookArcs } from '../arcs/book-arcs.js';
+import { wholeBookIds, issueOnlyIds, connectBookArcs } from '../arcs/book-arcs';
 import { $ } from '../shared/dom.js';
 import { renderContents } from './contents.tsx';
 import { defaults, group, localBooks, validID } from '../app/app.js';

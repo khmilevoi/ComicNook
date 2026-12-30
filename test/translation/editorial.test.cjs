@@ -102,3 +102,36 @@ test('целая страница, отсутствие разметки и не
   assert.equal(editorialLayout(volume,5,'b'.repeat(64),data),undefined);
   assert.equal(editorialLayout(volume,5,sha),undefined);
 });
+
+test('кеш без ETag и недоступное хранилище не мешают загрузке с сервера', async () => {
+  for (const available of [true, false]) {
+    const changes = [];
+    const requests = [];
+    const writes = [];
+    const store = createEditorialStore(
+      {
+        location: { protocol: 'https:' },
+        caches: {
+          async open() {
+            if (!available) throw new Error('Нет доступа к кешу');
+            return {
+              match: async () => Response.json(edition),
+              put: async (url, response) => {
+                writes.push([url, response.headers.get('ETag')]);
+              },
+            };
+          },
+        },
+        fetch(url, { headers }) {
+          requests.push([url, headers['If-None-Match']]);
+          return Response.json({ ...edition, pages: {} }, { headers: { ETag: etag } });
+        },
+      },
+      (id) => changes.push([id, Boolean(store.get(id).pages[1])]),
+    );
+    await store.prepare(book);
+    assert.deepEqual(requests, [['/api/translation/sample/layout', undefined]]);
+    assert.deepEqual(changes, available ? [[book.id, true], [book.id, false]] : [[book.id, false]]);
+    assert.deepEqual(writes, available ? [['/api/translation/sample/layout', etag]] : []);
+  }
+});

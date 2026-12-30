@@ -3,8 +3,8 @@ import { $, make } from '../shared/dom.js';
 import { byName, render, resetFilters, state } from '../app/app.js';
 import { bestCopy, chooseCopy, editionSlots, libraryIssues, mediaType } from '../books/editions.js';
 import { shelfCover, shelfRecord, searchMatcher } from '../library/shelf.js';
-import { arcCatalog, arcTree } from './arcs.js';
-import { routeEdition, routeByKey } from './book-arcs.js';
+import { arcCatalog, arcTree } from './arcs';
+import { routeEdition, routeByKey } from './book-arcs';
 import { profile, guideConfig } from '../app/profile.js';
 
 // Keep navigation on this device. Searching should never lose a reader's place.

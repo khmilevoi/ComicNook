@@ -42,6 +42,7 @@ services:
       - ../sync/server.cjs:/app/server.cjs:ro
       - ../sync/client.js:/app/client.js:ro
       - ../sync/translation.cjs:/app/translation.cjs:ro
+      - ../sync/preparation.cjs:/app/preparation.cjs:ro
       - ../sync/reviewed.cjs:/app/reviewed.cjs:ro
       - ../sync/analysis.cjs:/app/analysis.cjs:ro
       - ../sync/jev.cjs:/app/jev.cjs:ro

@@ -5,6 +5,7 @@ const {join} = require('node:path');
 const {tmpdir} = require('node:os');
 const {DatabaseSync} = require('node:sqlite');
 const {createHash} = require('node:crypto');
+const {EventEmitter,getEventListeners} = require('node:events');
 const server = require('../sync/server.cjs');
 const createJev = require('../sync/jev.cjs');
 const {apply} = require('../sync/jev-layout.cjs');
@@ -372,4 +373,61 @@ test('background work leaves a reader slot and cached layouts remain available a
   assert.equal((await first).status,200);
   assert.equal((await reader).status,200);
   assert.equal(calls.length,3);
+});
+
+test('server background shares an active reader by JPEG and finishes after disconnect',async t=>{
+  const started=Promise.withResolvers(),release=Promise.withResolvers();
+  const {jev,post,book,calls,usage}=await setup(t,{async reply(input,n){
+    if (n===1) {
+      started.resolve();
+      await release.promise;
+    }
+    return answer(input);
+  }});
+  const response=new EventEmitter();
+  const reader=jev(response,{id:'book',page:1},{});
+  await started.promise;
+  writeFileSync(join(book,'2.jpg'),Buffer.concat([jpg,Buffer.from([1])]));
+  const signal=new AbortController().signal;
+  const job=jev.background({id:'book',page:2},signal);
+  try {
+    await t.waitFor(()=>assert.equal(getEventListeners(signal,'abort').length,1));
+    response.emit('close');
+    assert.deepEqual(await jev.background({id:'book',page:3}),{status:429,seconds:3});
+  } finally { release.resolve(); }
+  await reader;
+  assert.deepEqual(await job,{status:200,data:layout(1,split)});
+  assert.equal(getEventListeners(signal,'abort').length,0);
+  assert.deepEqual(await (await post()).json(),layout(1,split));
+  assert.equal(calls.length,2);
+  assert.deepEqual(usage(),[246]);
+});
+
+test('server background respects editorial layout, cancellation and unavailable sources',async t=>{
+  const {jev,calls,keyFile}=await setup(t,{pageLayout:async(id,page)=>page===1 && layout(1,[full])});
+  const second={id:'book',page:2};
+  assert.deepEqual(await jev.background(second,AbortSignal.abort()),{status:499});
+  assert.deepEqual(await jev.background({id:'book',page:4}),{status:404,missing:true});
+  writeFileSync(keyFile,'');
+  assert.deepEqual(await jev.background(second),{status:503,disabled:true,seconds:3600});
+  assert.deepEqual(await jev.background({id:'book',page:1}),
+    {status:200,data:{...layout(1,[full]),editorial:true}});
+  assert.equal(calls.length,0);
+});
+
+test('server background distinguishes a UTC budget pause from an uncertain charge',async t=>{
+  let now=Date.parse('2026-03-31T23:59:00Z');
+  const {jev,calls,usage}=await setup(t,{monthlyUSD:'0.002753',now:()=>now,reply(input,n){
+    if (n===2) throw Error('private');
+    return answer(input);
+  }});
+  const page={id:'book',page:1};
+  assert.deepEqual(await jev.background(page),{status:503,limited:true,seconds:60});
+  assert.deepEqual(usage(),[123]);
+  now+=60000;
+  assert.deepEqual(await jev.background(page),{status:503});
+  assert.deepEqual(await jev.background({id:'book',page:2}),{status:429,seconds:60});
+  assert.deepEqual(usage(),[123,65536]);
+  assert.equal(calls.length,2);
+  assert.deepEqual(Object.keys(calls[1].questions),['A']);
 });

@@ -8,7 +8,8 @@ const source = path => readFileSync(join(__dirname,'..',path),'utf8');
 test('Panel release mounts Jev code read-only and keeps both keys out of the bundle', () => {
   const stage = source('tools/publish-panel-rpi.ps1').split('Push-Location')[0];
   const compose = source('deploy/compose.rpi.yaml');
-  for (const file of ['sync/reviewed.cjs','sync/analysis.cjs','sync/jev.cjs','sync/jev-layout.cjs','sync/jev-layout.py','src/panels.js']) {
+  for (const file of ['sync/reviewed.cjs','sync/analysis.cjs','sync/preparation.cjs',
+    'sync/jev.cjs','sync/jev-layout.cjs','sync/jev-layout.py','src/panels.js']) {
     assert.ok(source(file).length);
     assert.ok(stage.includes("'" + file + "'"));
     assert.ok(compose.includes('../'+file+':/app/'+file.split('/')[1]+':ro'));
@@ -17,6 +18,18 @@ test('Panel release mounts Jev code read-only and keeps both keys out of the bun
   assert.match(compose,/JEV_API_KEY_FILE: \/run\/panel-secrets\/jev\.key/);
   assert.match(compose,/JEV_MONTHLY_USD: "5"/);
   assert.match(source('rpi.toml'),/files = \["\.secrets\/deepl\.key"\]\s+file_mode = "0640"\s+groups = \["panel-jev"\]/);
+});
+
+test('legacy Compose mounts the same preparation and translation modules as staging', () => {
+  const compose = source('deploy/compose.yaml');
+  const api = source('tools/deploy_sync.py').match(/API_FILES = \(([^)]+)\)/)[1];
+  const files = [...api.matchAll(/"sync\/([^"]+)"/g)].map(match=>match[1]);
+  assert.ok(files.includes('preparation.cjs'));
+  assert.ok(files.includes('translation.cjs'));
+  for (const file of files) {
+    assert.ok(source('sync/'+file).length);
+    assert.ok(compose.includes('./sync/'+file+':/app/'+file+':ro'));
+  }
 });
 
 test('Jev proxy uses the same restricted hosts with a separate read timeout', () => {

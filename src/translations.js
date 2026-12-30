@@ -96,41 +96,89 @@
 
     // The current rolling window can also catch up on reconnect. Never
     // submit from a stored smart flag alone or retry an ambiguous charge.
-    const submitting = new Set();
+    const submitting = new Set(), smartRequests = new Map();
+    // Не отправляем два заказа из одного устаревшего снимка статуса книги.
+    async function smartRequest(bookId,run) {
+      const previous = smartRequests.get(bookId);
+      const task = previous ? previous.catch(()=>{}).then(()=>run(true)) : run(false);
+      smartRequests.set(bookId,task);
+      try { await task; }
+      finally { if (smartRequests.get(bookId)===task) smartRequests.delete(bookId); }
+    }
+    // В этих пакетах только ASCII. Ограничение keepalive относится ко всем
+    // незавершённым отправкам вкладки, а не к каждому запросу отдельно.
+    let sendingBytes = 0;
+    async function sendPlan(data) {
+      const options = post(data);
+      const size = options.body.length;
+      if (!data.prepare || sendingBytes+size>65536) return request(endpoint,options);
+      sendingBytes += size;
+      try { return await request(endpoint,{...options,keepalive:true}); }
+      finally { sendingBytes -= size; }
+    }
     let smartLayout;
     function setSmartLayout(load) { smartLayout = load; }
     async function smart(item,signal,selected,knownStatus) {
       if (submitting.has(item.id)) return;
       submitting.add(item.id);
-      try { await submitSmart(item,signal,selected,knownStatus); }
+      try {
+        await smartRequest(item.bookId,waited=>
+          submitSmart(item,signal,selected,waited ? undefined : knownStatus));
+      }
       finally { submitting.delete(item.id); }
     }
     async function submitSmart(item,signal,selected,knownStatus) {
       if (!item.smart || item.arc || signal?.aborted || unavailable() || env.document?.hidden ||
           (!knownStatus && !selected())) return;
       const {id,bookId,first,last} = item;
+      const live = () => {
+        if (signal?.aborted || !selected()) return;
+        const entry = store.snapshot().items.find(i => i.id===id);
+        if (!entry?.smart || entry.arc || entry.issueId!==item.issueId || entry.bookId!==bookId ||
+            entry.first!==first || entry.last!==last || !['downloading','ready'].includes(entry.status)) return;
+        return Array.from({length:last-first+1},(_,i)=>first+i);
+      };
+      return submitRanges(bookId,live,knownStatus,false);
+    }
+    function planStatus(response,prepare) {
+      if (response.ok) {
+        if (response.headers?.get('X-Panel-Translation')!=='disabled') return response.json();
+        return response.json().then(status=>({...status,layoutOnly:true}));
+      }
+      // Отсутствие DeepL не мешает разметке. Другие сбои не дают права на заказ.
+      if (prepare && response.status===503) {
+        return response.json().then(status=>{
+          if (status?.status==='disabled' && !status.paused)
+            return {ready:[],pending:[],failed:[],layoutOnly:true};
+        },()=>undefined);
+      }
+    }
+    async function submitRanges(bookId,selected,knownStatus,prepare,layoutOnly = false) {
       const direct = !knownStatus;
       if (!knownStatus) {
         const response = await request(endpoint+'/'+bookId,{signal:AbortSignal.timeout(2500)});
-        if (!response.ok) return;
-        knownStatus = await response.json();
+        knownStatus = await planStatus(response,prepare);
       }
-      if (knownStatus.paused) return;
+      if (!knownStatus || knownStatus.paused) return;
+      layoutOnly ||= knownStatus.layoutOnly;
+      if (layoutOnly && !prepare) return;
       const {ready,pending,failed} = knownStatus;
       if (![ready,pending,failed].every(Array.isArray)) return;
       const reviewed = smartLayout && await smartLayout(bookId);
       if (smartLayout && !reviewed) return;
       const known = new Set([...ready,...pending,...failed]);
-      const pages = [];
-      for (let n=first;n<=last;n++) {
-        if (!known.has(n) && !store.translated(bookId,n) && !reviewed?.(n)) pages.push(n);
-      }
-      if (!pages.length || signal?.aborted || unavailable() || env.document?.hidden || !selected()) return;
-      const live = store.snapshot().items.find(i => i.id===id);
-      if (!live?.smart || live.arc || live.issueId!==item.issueId || live.bookId!==bookId ||
-          live.first!==first || live.last!==last || !['downloading','ready'].includes(live.status)) return;
-      if (pages.length) {
-        const batch = await request(endpoint,post({id:bookId,pages,intent:'smart'}));
+      if (unavailable() || env.document?.hidden) return;
+      const numbers = selected()?.filter(n=>!reviewed?.(n));
+      if (!numbers?.length) return;
+      for (let i=0;i<numbers.length;i+=4096) {
+        const range = numbers.slice(i,i+4096);
+        if (i) {
+          const live = new Set(selected());
+          if (unavailable() || env.document?.hidden || !range.every(n=>live.has(n))) return;
+        }
+        const pages = layoutOnly ? [] : range.filter(n=>!known.has(n) && !store.translated(bookId,n));
+        if (!pages.length && !prepare) continue;
+        const batch = await sendPlan({id:bookId,pages,intent:'smart',...(prepare && {prepare:{pages:range}})});
         if (!batch.ok) return;
         const update = await batch.json();
         for (const key of ['ready','pending','failed']) knownStatus[key].push(...update[key]);
@@ -142,7 +190,34 @@
     // prefetched image, a remote bookmark or a hidden page is not reading it.
     let reading, dwell;
     const visible = () => !env.document?.hidden && !env.document?.querySelector('dialog[open],#reader[hidden],#pageImage[hidden]');
-    function watch(id,page,source,loaded,reviewed) {
+    function windowPages(issue) {
+      const books = new Map();
+      if (!issue.arc || reading!==issue || !issue.loaded || issue.deadline==null || !visible() || unavailable()) return books;
+      const ranges = env.PanelSmart?.readingWindow?.(issue.arc.key) ?? [];
+      for (const {issueId,bookId,first,last} of ranges) {
+        if (issueId===issue.arc.issueId) continue;
+        if (!books.has(bookId)) books.set(bookId,new Set());
+        const pages = books.get(bookId);
+        for (let n=first;n<=last;n++) {
+          if (bookId!==issue.id || n<issue.first || n>issue.last) pages.add(n);
+        }
+      }
+      return books;
+    }
+    function prepareWindow(issue,layoutOnly) {
+      const tasks = [];
+      for (const [id,numbers] of windowPages(issue)) {
+        if (!numbers.size) continue;
+        // Выбор арки, пауза или состояние книги могли измениться за время запроса.
+        const selected = () => {
+          const live = windowPages(issue).get(id);
+          return live && [...numbers].filter(n=>live.has(n));
+        };
+        tasks.push(smartRequest(id,()=>submitRanges(id,selected,undefined,true,layoutOnly)));
+      }
+      return Promise.allSettled(tasks);
+    }
+    function watch(id,page,source,loaded,reviewed,arc) {
       const first = source?.page ?? page, last = source?.last ?? page;
       if (!id || reading?.id!==id || reading.first!==first || reading.last!==last) {
         env.clearTimeout(dwell);
@@ -152,6 +227,7 @@
       reading.page = page;
       reading.loaded = loaded;
       reading.reviewed = reviewed;
+      reading.arc = arc;
       resume();
     }
     function resume() {
@@ -174,29 +250,36 @@
       try {
         const {id,first,last} = issue;
         const response = await request(endpoint+'/'+id);
-        if (!response.ok) return;
-        const {ready,pending,failed,paused} = await response.json();
-        if (paused) return;
+        const status = await planStatus(response,!issue.submitted);
+        if (!status || status.paused) return;
+        const {ready,pending,failed,layoutOnly} = status;
         if (![ready,pending,failed].every(Array.isArray) || reading!==issue ||
             !issue.loaded || issue.deadline==null || unavailable() || !visible()) return;
         const current = issue.page;
+        const reviewed = issue.reviewed?.(current);
+        const prepare = !issue.submitted && !reviewed;
         const skip = new Set([...ready,...failed]);
-        const priority = !skip.has(current) && !store.translated(id,current) && !issue.reviewed?.(current);
+        const priority = !layoutOnly && !reviewed && !skip.has(current) && !store.translated(id,current);
         const pages = priority ? [current] : [];
-        if (!issue.submitted) {
+        if (!issue.submitted && !layoutOnly) {
           for (const n of pending) skip.add(n);
           for (let n=first;n<=last;n++) {
             if (n!==current && !skip.has(n) && !store.translated(id,n) && !issue.reviewed?.(n)) pages.push(n);
           }
         }
-        if (pages.length) {
-          const batch = await request(endpoint,post({id,pages,intent:'reading',...(priority && {priority:current})}));
+        // Диапазон для разметки не даёт разрешения на перевод готовых или ошибочных страниц.
+        if (prepare || pages.length) {
+          const batch = await sendPlan({id,pages,intent:'reading',
+            ...(prepare && {prepare:{first,last,current}}),
+            ...(priority && {priority:current})
+          });
           if (!batch.ok) return;
           refresh(0);
         }
         issue.submitted = true;
         issue.sent = current;
         if (reading===issue && issue.page===current) env.dispatchEvent(new Event('panel:reader-translation'));
+        if (prepare) return prepareWindow(issue,layoutOnly);
       } catch { /* Leave the original visible. Never auto-retry a failed charge. */ }
       finally {
         issue.sending = false;

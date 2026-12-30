@@ -127,6 +127,19 @@ test('only weak local guesses on a single-panel opening with a large title lose 
   }
 });
 
+test('при переходе между томами читалка передаёт ключ арки и текущий выпуск',async()=>{
+  const arc = {key:'local:story',mode:'smart',books:[{id:'one'},{id:'two'}],
+    ranges:[{id:'book',page:1,last:1},{id:'other',page:1,last:2}]};
+  const calls = [];
+  const translator = {async check(){},watch(id,n,source,loaded,reviewed,context){
+    if (loaded) calls.push([id,n,source.last,context.key,context.issueId]);
+  }};
+  const {$} = await openReader(pair,'page','instant',undefined,undefined,undefined,arc,{translator});
+  $('#nextPage').onclick();
+  await $('#pageImage').onload();
+  assert.deepEqual(calls,[['book',1,1,arc.key,'one'],['other',1,2,arc.key,'two']]);
+});
+
 test('arc count updates only after the last page loads',async () => {
   const arc = {key:'local:story',books:[{id:'one'},{id:'two',read:true}]};
   const {$} = await openReader(pair,'page','instant',undefined,undefined,undefined,arc);

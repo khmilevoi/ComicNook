@@ -83,6 +83,30 @@ function refinement() {
     after:{dialogues:null,revision:null,recognized:null,translated:null}};
 }
 
+function validPages(pages,limit) {
+  return Array.isArray(pages) && pages.length<=4096 && new Set(pages).size===pages.length &&
+    pages.every(n=>Number.isSafeInteger(n) && n>=1 && n<=limit);
+}
+
+// Подготовка разметки может охватывать уже переведённые страницы. Только
+// верхний список pages даёт разрешение на новые обращения к переводчику.
+function preparationPages({prepare,intent,pages,retry},limit) {
+  if (!prepare || typeof prepare!=='object' || Array.isArray(prepare) || retry!==undefined) return;
+  if (intent==='smart') {
+    if (Object.keys(prepare).length!==1 || !validPages(prepare.pages,limit) || !prepare.pages.length) return;
+    const allowed = new Set(prepare.pages);
+    if (pages.every(n=>allowed.has(n))) return prepare.pages;
+  } else if (intent==='reading') {
+    const {first,last,current} = prepare;
+    if (Object.keys(prepare).length!==3 || ![first,last,current].every(Number.isSafeInteger) ||
+        first<1 || first>current || current>last || last>limit || last-first>=4096 ||
+        !pages.every(n=>n>=first && n<=last)) return;
+    const result = [current];
+    for (let n=first;n<=last;n++) if (n!==current) result.push(n);
+    return result;
+  }
+}
+
 module.exports = function translations(catalogPath,readCatalog,options={}) {
   const dir = options.dir ?? process.env.PANEL_TRANSLATION_DIR;
   const keyFile = options.keyFile ?? process.env.DEEPL_AUTH_KEY_FILE;
@@ -151,7 +175,7 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
       return [st.dev,st.ino,st.size,st.mtimeNs,st.ctimeNs].join(':');
     } catch { return null; }
   }
-  let busy = false,paidDrain = false,blocked,blockedVersion;
+  let busy,paidDrain = false,blocked,blockedVersion;
   // Only delay the next translation. A failed page keeps its durable claim,
   // while standalone geometry remains available during the provider outage.
   const scheduleResume = options.scheduleResume || setTimeout;
@@ -170,7 +194,7 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
     return version;
   }
 
-  // Detection has no durable job or billing state. Only the result survives a restart.
+  // Запрос открытой страницы не создаёт постоянного задания или разрешения на оплату.
   // Share the CPU slot with translation and coalesce repeated polls for the same file.
   const pending = new Map(), recent = new Map();
   const geometryFile = hash=>join(cache,hash+'.geometry.json');
@@ -312,7 +336,7 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
 
   async function drain() {
     if (busy || signal.signal.aborted) return;
-    busy = true;
+    busy = Promise.withResolvers();
     try {
       while (!signal.signal.aborted) {
         if (refinements.size) {
@@ -335,11 +359,22 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
             continue;
           }
         }
-        if (!paidDrain || cooldown) break;
-        const job = takeNext();
-        if (!job) break;
-        const keyVersion = canTranslate();
-        if (!keyVersion || blocked) break;
+        const job = paidDrain && !cooldown && takeNext();
+        const keyVersion = job && canTranslate();
+        if (!keyVersion || blocked) {
+          const item = preparation.nextGeometry();
+          if (!item) break;
+          try {
+            if (!await manual.pageLayout(item.id,item.n) && !await manual.page(item.id,item.n) &&
+                !signal.signal.aborted && !paused.get(item.id)) {
+              pending.set(item.key,item);
+              await analyze(item.key,item);
+            }
+          } finally {
+            preparation.finishGeometry(item);
+          }
+          continue;
+        }
         const {id,n,stamp:version} = job;
         const set = (state,hash=null,error=null)=>update.run(state,hash,error,id,n,version);
         let hash,claimed = false;
@@ -385,9 +420,9 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
         }
       }
     } finally {
-      busy = false;
+      busy.resolve();
+      busy = undefined;
       paidDrain = false;
-      if (signal.signal.aborted) db.close();
     }
   }
   function kick(translate=true) {
@@ -395,6 +430,9 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
     if (translate) paidDrain = true;
     setImmediate(()=>drain().catch(()=>console.error('Panel translation queue unavailable')));
   }
+  const preparation = require('./preparation.cjs')(db,{
+    preparePanels:options.preparePanels,readCatalog,stamp,manual,signal:signal.signal,kick:()=>kick(false)
+  });
   kick();
 
   function enqueue(id,pages,retry) {
@@ -510,17 +548,17 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
           if (foreground?.id===id) foreground = undefined;
         } else {
           db.prepare('DELETE FROM paused_books WHERE id=?').run(id);
-          if (next.get()) kick();
+          preparation.wake();
+          kick(!!next.get());
         }
         return json(res,200,manifest(id,limit,null,await manual.list(id,limit)));
       }
       const single = post ? body.pages===undefined : !!match[2];
       const pages = post ? (single ? [body.page] : body.pages) : (single ? [Number(match[2])] : null);
       if (pages!==null || post) {
-        if (!Array.isArray(pages) || !pages.length || pages.length>4096 ||
-            (post && !single && body.page!==undefined) || new Set(pages).size!==pages.length ||
-            !pages.every(n=>Number.isSafeInteger(n) && n>=1 && n<=limit)) return fail(400);
+        if (!validPages(pages,limit) || (post && !single && body.page!==undefined)) return fail(400);
       }
+      let prepare;
       if (post) {
         // Legacy clients submit arbitrary download ranges without intent.
         // Reject those old requests rather than billing on reconnect.
@@ -528,6 +566,11 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
         if (body.intent==='smart' && (single || body.retry || body.priority!==undefined)) return fail(400);
         if (body.retry!==undefined && typeof body.retry!=='boolean') return fail(400);
         if (body.priority!==undefined && !pages.includes(body.priority)) return fail(400);
+        if (body.prepare!==undefined) {
+          if (single) return fail(400);
+          prepare = preparationPages(body,limit);
+          if (!prepare) return fail(400);
+        } else if (!pages.length) return fail(400);
       }
       if (single) {
         const page = await manual.page(id,pages[0],true);
@@ -538,9 +581,15 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
       }
       const review = single ? new Map() : await manual.list(id,limit,pages);
       const remaining = pages?.filter(n=>!review.has(n));
+      if (prepare) {
+        if (paused.get(id)) return json(res,409,{status:'paused',paused:true});
+        if (!preparation.fits(id,prepare)) return json(res,429,{status:'busy'});
+      }
       // Reviewed pages are readable independently of the paid service. A
       // regular single-book probe keeps its historical credential check.
-      if (!review.size && (!enabled || (!single && !canTranslate()))) return json(res,503,{status:'disabled'});
+      if (!review.size && !(prepare && !pages.length) && (!enabled || (!single && !canTranslate()))) {
+        return json(res,503,{status:'disabled'});
+      }
       if (post && remaining.length) {
         if (!canTranslate()) return json(res,503,{status:'disabled'});
         if (paused.get(id)) return json(res,409,{status:'paused',paused:true});
@@ -552,6 +601,7 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
         if (n && !review.has(n) && get.get(id,n)?.state==='queued') foreground = {id,n};
         if (!blocked && next.get()) kick();
       }
+      if (prepare) preparation.add(id,prepare,body.prepare.current);
       if (single) {
         const job = get.get(id,pages[0]);
         if (!job || job.stamp!==stamp(id,job.n)) return fail(404);
@@ -572,6 +622,7 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
         }
         return sendImage(res,image,readGeometry(path+'.dialogues.json',digest(image)));
       }
+      if (!post) res.setHeader('X-Panel-Translation',canTranslate() && !blocked ? 'enabled' : 'disabled');
       json(res,200,manifest(id,limit,pages,review));
     } catch { fail(503); }
   }
@@ -579,6 +630,8 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
     clearTimeout(cooldown);
     signal.abort();
     for (const request of refinements.values()) request.reject(Error('interrupted'));
-    if (!busy) db.close();
+    const panels = preparation.close();
+    if (!busy && !panels) return db.close();
+    return Promise.allSettled([busy?.promise,panels]).then(()=>db.close());
   }};
 };

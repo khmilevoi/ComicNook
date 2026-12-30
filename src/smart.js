@@ -17,18 +17,22 @@ import { issueChoice } from './downloads.js';
     const remove = items.filter(i => i.smart && managed.has(i.issueId) && !pinned.has(i.issueId) &&
       !open(i) && read({id:i.issueId}));
     const start = arcs.findIndex(arc => arc.key === previous)+1;
-    const pending = new Set(), windowIds = new Set();
+    const pending = new Set(), windowIds = new Set(), windows = new Map();
     let cancelled;
     const groups = [...arcs.slice(start),...arcs.slice(0,start)].map(arc => {
       const smart = arc.mode === 'smart';
-      const seen = new Set(), jobs = [];
+      const seen = new Set(), jobs = [], ranges = [];
+      if (smart) windows.set(arc.key,ranges);
       for (const issue of arc.books.slice(smart ? Math.max(0,arc.cursor || 0) : 0)) {
         const id = String(issue.id);
         if (seen.has(id) || (smart && read(issue))) continue;
         const source = copy(id);
         if (!source) continue;
         seen.add(id);
-        if (smart && !pinned.has(id)) windowIds.add(id);
+        if (smart && !pinned.has(id)) {
+          windowIds.add(id);
+          ranges.push({issueId:id,bookId:source.book.id,first:source.page,last:source.last});
+        }
         const existing = choice(id,items);
         if (existing?.cancelled && existing.status==='error') cancelled ??= existing;
         if (!pending.has(id) && (!existing || ((existing.smart || existing.arc) &&
@@ -45,9 +49,12 @@ import { issueChoice } from './downloads.js';
     });
     // Rotate the starting arc after each transfer, even when the previous
     // transfer exhausted one group or satisfied several overlapping groups.
-    if (cancelled) windowIds.clear();
+    if (cancelled) {
+      windowIds.clear();
+      windows.clear();
+    }
     const next = cancelled ? undefined : groups.find(jobs => jobs.length)?.[0];
-    return {remove,promote,next,remaining:pending.size,windowIds,pinned,cancelled};
+    return {remove,promote,next,remaining:pending.size,windowIds,windows,pinned,cancelled};
   }
   if (typeof module !== 'undefined') {
     module.exports = {plan};
@@ -186,11 +193,13 @@ import { issueChoice } from './downloads.js';
     const {next} = plan(queues(),root.smartIsRead,bestCopy,store.snapshot().items,issueChoice,open,previous);
     return next?.item.id === item.id;
   }
-  function windowIds() {
-    if (paused || !loaded) return new Set();
-    return plan(queues(),root.smartIsRead,bestCopy,store.snapshot().items,issueChoice,open,previous).windowIds;
+  function currentPlan() {
+    if (!paused && loaded)
+      return plan(queues(),root.smartIsRead,bestCopy,store.snapshot().items,issueChoice,open,previous);
   }
-  root.PanelSmart = {refresh,pause,resume,canRetry,windowIds,retry:run,libraryReady() {
+  const windowIds = () => currentPlan()?.windowIds ?? new Set();
+  const readingWindow = key => currentPlan()?.windows.get(key) ?? [];
+  root.PanelSmart = {refresh,pause,resume,canRetry,windowIds,readingWindow,retry:run,libraryReady() {
     loaded = true;
     refresh();
     root.PanelTranslations?.refresh?.();

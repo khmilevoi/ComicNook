@@ -1005,7 +1005,8 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
           const book = active;
           const reviewed = n=>layoutQueue.reviewedPage(book,n)?.editorial===book.id;
           if (!layoutQueue.known(book) || reviewed(current)) translator.watch();
-          else translator.watch(book.id,current,chapter?.source,true,reviewed);
+          else translator.watch(book.id,current,chapter?.source,true,reviewed,
+            arc && chapter ? {key:arc.key,issueId:String(chapter.issue.id)} : undefined);
         };
         if (preparing) preparing.then(watch);
         else watch();

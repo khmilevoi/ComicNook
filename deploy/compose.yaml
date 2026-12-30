@@ -22,6 +22,7 @@ services:
       - "./sync/server.cjs:/app/server.cjs:ro"
       - "./sync/client.js:/app/client.js:ro"
       - "./sync/translation.cjs:/app/translation.cjs:ro"
+      - "./sync/preparation.cjs:/app/preparation.cjs:ro"
       - "./sync/reviewed.cjs:/app/reviewed.cjs:ro"
       - "./public/library:/library:ro"
       - "panel-progress:/data"

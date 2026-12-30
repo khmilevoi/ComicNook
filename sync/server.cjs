@@ -55,9 +55,10 @@ function validChanges(changes,limits) {
 }
 
 function server(path,catalogPath = process.env.CATALOG,translationOptions,jevOptions) {
-  let translation;
+  let translation, jev, analysis;
   try {
-    translation = translations(catalogPath,()=>readCatalog(catalogPath),translationOptions);
+    translation = translations(catalogPath,()=>readCatalog(catalogPath),
+      {preparePanels:(body,signal)=>jev?.background?.(body,signal),...translationOptions});
   } catch {
     // A missing volume or a queue owned by another instance must not take
     // the reader's progress API offline.
@@ -65,7 +66,6 @@ function server(path,catalogPath = process.env.CATALOG,translationOptions,jevOpt
     translation = translations(null,null);
   }
   const db = new DatabaseSync(path);
-  let jev, analysis;
   try {
     jev = require('./jev.cjs')(db,catalogPath,()=>readCatalog(catalogPath),
       {...jevOptions,pageLayout:translation.pageLayout});
@@ -164,7 +164,12 @@ function server(path,catalogPath = process.env.CATALOG,translationOptions,jevOpt
       if (analysis) res.setHeader('X-Panel-Analysis','1');
       res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'}).end(data);
     } catch (e) { console.error(e.message); fail(500); }
-  }).on('close',()=>{analysis?.close();translation.close();db.close();});
+  }).on('close',()=>{
+    analysis?.close();
+    const drained = translation.close();
+    if (drained) drained.then(()=>db.close());
+    else db.close();
+  });
 }
 module.exports = server;
 if (require.main === module) server(process.env.DB || '/data/progress.sqlite').listen(8787,process.env.HOST || '127.0.0.1');

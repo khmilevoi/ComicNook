@@ -545,7 +545,8 @@ test('автоматический перевод выпуска пропуск�
   const {api,tick,posts}=reader();
   api.watch('book',3,{page:2,last:5},true,n=>n===2 || n===5);
   await tick(3000);
-  assert.deepEqual(posts,[{id:'book',pages:[3],intent:'reading',priority:3}]);
+  assert.deepEqual(posts,[{id:'book',pages:[3],intent:'reading',priority:3,
+    prepare:{first:2,last:5,current:3}}]);
 });
 
 test('visible dwell survives same-issue turns and prioritizes the current pending page',async()=>{
@@ -561,10 +562,157 @@ test('visible dwell survives same-issue turns and prioritizes the current pendin
   await tick(1099);
   assert.deepEqual(posts,[]);
   await tick(1);
-  assert.deepEqual(posts,[{id:'book',pages:[3,2,5],intent:'reading',priority:3}]);
+  assert.deepEqual(posts,[{id:'book',pages:[3,2,5],intent:'reading',priority:3,
+    prepare:{first:2,last:5,current:3}}]);
   api.resume();
   await tick(5000);
   assert.equal(posts.length,1);
+  api.watch('book',5,source,true);
+  await tick(400);
+  assert.deepEqual(posts.slice(1),[{id:'book',pages:[5],intent:'reading',priority:5}]);
+});
+
+test('готовые и ошибочные страницы получают разметку без нового заказа перевода',async()=>{
+  const {api,tick,posts,data,saved}=reader();
+  const source={page:1,last:4};
+  saved.add(2);
+  data.ready.push(3);
+  data.pending=[];
+  api.watch('book',1,source,true);
+  await tick(3000);
+  api.watch('book',4,source,true);
+  await tick(400);
+  assert.deepEqual(posts,[{id:'book',pages:[],intent:'reading',prepare:{first:1,last:4,current:1}}]);
+});
+
+test('редакционный выпуск не заказывает фоновую разметку',async()=>{
+  const {api,tick,posts}=reader();
+  api.watch('book',2,{page:1,last:4},true,()=>true);
+  await tick(3000);
+  assert.deepEqual(posts,[]);
+});
+
+const activeArc = {key:'local:story',issueId:'1'};
+const ranges = [
+  {issueId:'1',bookId:'book',first:1,last:4},
+  {issueId:'2',bookId:'book',first:4,last:6},
+  {issueId:'3',bookId:'other',first:1,last:4},
+  {issueId:'4',bookId:'other',first:4,last:5},
+  {issueId:'5',bookId:'paused',first:1,last:2}
+];
+
+test('поздняя разметка текущей страницы сохраняет заказ остальных страниц',async()=>{
+  const {api,tick,posts}=reader();
+  api.watch('book',3,{page:2,last:5},true,n=>n===3);
+  await tick(3000);
+  assert.deepEqual(posts,[{id:'book',pages:[2,5],intent:'reading'}]);
+});
+
+test('без DeepL у явно читаемого выпуска и его окна запрашивается только разметка',async()=>{
+  for (const reason of ['disabled','header','other']) {
+    const {api,tick,posts,env,data}=reader();
+    env.PanelSmart={readingWindow:()=>[ranges[0],ranges[2]]};
+    const normal=env.fetch;
+    env.fetch=async(url,params)=>{
+      if (params.method!=='POST' && url.endsWith(reason==='other' ? '/other' : '/book')) {
+        return reason==='header' ? Response.json(data,{headers:{'X-Panel-Translation':'disabled'}}) :
+          Response.json({status:'disabled'},{status:503});
+      }
+      return normal(url,params);
+    };
+    api.watch('book',2,{page:1,last:4},true,()=>false,activeArc);
+    await tick(3000);
+    assert.deepEqual(posts,[
+      {id:'book',pages:reason==='other' ? [2] : [],intent:'reading',prepare:{first:1,last:4,current:2},
+        ...(reason==='other' && {priority:2})},
+      {id:'other',pages:[],intent:'smart',prepare:{pages:[1,2,3,4]}}
+    ],reason);
+  }
+});
+
+test('отказ в доступе, пустой ответ и сбой сервера не разрешают подготовку',async()=>{
+  for (const other of [false,true]) {
+    for (const response of [Response.json({status:'disabled'},{status:403}),
+      new Response(null,{status:503}),Response.json({status:'unavailable'},{status:503})]) {
+      const {api,tick,posts,env}=reader();
+      env.PanelSmart={readingWindow:()=>[ranges[0],ranges[2]]};
+      const normal=env.fetch;
+      env.fetch=async(url,params)=>params.method!=='POST' && url.endsWith(other ? '/other' : '/book') ?
+        response : normal(url,params);
+      api.watch('book',2,{page:1,last:4},true,()=>false,activeArc);
+      await tick(3000);
+      assert.deepEqual(posts.map(p=>p.id),other ? ['book'] : []);
+    }
+  }
+});
+
+test('при чтении готовим окно арки по физическим книгам до локальной загрузки',async()=>{
+  const {api,tick,posts,env,saved}=reader();
+  const options=[], normal=env.fetch;
+  env.PanelSmart={readingWindow:key=>key===activeArc.key ? ranges : []};
+  env.fetch=async(url,params)=>{
+    if (params.method==='POST') options.push(params);
+    else if (url.endsWith('/paused')) return Response.json({paused:true});
+    else if (url.endsWith('/other')) return Response.json({ready:[1],pending:[3],failed:[4]});
+    return normal(url,params);
+  };
+  saved.add(6);
+  api.setSmartLayout(async id=>n=>id==='other' && n===5);
+  api.watch('book',1,{page:1,last:4},true,()=>false,activeArc);
+  await tick(2999);
+  assert.deepEqual(posts,[]);
+  await tick(1);
+  assert.deepEqual(posts[0],{id:'book',pages:[2],intent:'reading',prepare:{first:1,last:4,current:1}});
+  assert.equal(posts.length,3);
+  assert.deepEqual(posts.find(p=>p.id==='other'),
+    {id:'other',pages:[2],intent:'smart',prepare:{pages:[1,2,3,4]}});
+  assert.deepEqual(posts.find(p=>p.id==='book' && p.intent==='smart'),
+    {id:'book',pages:[5],intent:'smart',prepare:{pages:[5,6]}});
+  assert.ok(options.every(params=>params.keepalive));
+});
+
+test('готовый выпуск в окне ждёт конкурирующий заказ без повторного перевода',async()=>{
+  const {api,tick,posts,env,item,data}=reader();
+  const started=Promise.withResolvers(), resume=Promise.withResolvers();
+  Object.assign(item,{smart:true,issueId:'2',first:5,last:6});
+  env.PanelSmart={readingWindow:()=>ranges.slice(0,2)};
+  const normal=env.fetch;
+  env.fetch=async(url,params)=>{
+    if (params.method==='POST' && JSON.parse(params.body).intent==='smart') {
+      started.resolve();
+      await resume.promise;
+    }
+    return normal(url,params);
+  };
+  data.ready.push(2);
+  const downloading=api.smart(item,null,()=>true);
+  await started.promise;
+  api.watch('book',1,{page:1,last:4},true,()=>false,activeArc);
+  const reading=tick(3000);
+  await new Promise(resolve=>setImmediate(resolve));
+  resume.resolve();
+  await Promise.all([downloading,reading]);
+  assert.deepEqual(posts.filter(p=>p.intent==='smart'),[
+    {id:'book',pages:[5,6],intent:'smart'},
+    {id:'book',pages:[],intent:'smart',prepare:{pages:[5,6]}}
+  ]);
+});
+
+test('после отмены окна или потери связи не заказываем соседний выпуск',async()=>{
+  for (const reason of ['pause','offline','hidden','close']) {
+    const {api,tick,posts,env}=reader();
+    env.PanelSmart={readingWindow:()=>ranges.slice(0,2)};
+    api.setSmartLayout(async()=>{
+      if (reason==='pause') env.PanelSmart.readingWindow=()=>[];
+      if (reason==='offline') env.navigator.onLine=false;
+      if (reason==='hidden') env.document.hidden=true;
+      if (reason==='close') api.watch();
+      return ()=>false;
+    });
+    api.watch('book',1,{page:1,last:4},true,()=>false,activeArc);
+    await tick(3000);
+    assert.deepEqual(posts.map(p=>p.intent),['reading'],reason);
+  }
 });
 
 test('closed, hidden, replaced and offline readers do not enqueue stale issues',async()=>{
@@ -587,7 +735,8 @@ test('closed, hidden, replaced and offline readers do not enqueue stale issues',
   env.navigator.onLine=true;
   api.resume();
   await tick(3000);
-  assert.deepEqual(posts,[{id:'book',pages:[8],intent:'reading',priority:8}]);
+  assert.deepEqual(posts,[{id:'book',pages:[8],intent:'reading',priority:8,
+    prepare:{first:8,last:8,current:8}}]);
 });
 
 test('closing a reader while a status request is in flight cancels the batch',async()=>{

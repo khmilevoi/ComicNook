@@ -171,6 +171,23 @@ test('overlapping full arc wins, including read and pre-cursor books, and rotate
   assert.equal(decide([smart,full],items,'b').next.key,'a');
 });
 
+test('окно подготовки использует те же пять выпусков только читаемой арки',()=>{
+  const arcs = [arc('current','smart','12334567890',1),arc('other','smart','0'),arc('pinned','all','6')];
+  const result = plan(arcs,read,id=>{
+    const source = copy(id);
+    if (source && +id>=7) source.book.id='second';
+    return source;
+  },[{issueId:'3',smart:true,status:'ready'}],choice,()=>false);
+  assert.deepEqual(structuredClone(result.windows.get('current')),[
+    {issueId:'3',bookId:'book',first:3,last:3},
+    {issueId:'7',bookId:'second',first:7,last:7},
+    {issueId:'8',bookId:'second',first:8,last:8},
+    {issueId:'9',bookId:'second',first:9,last:9}
+  ]);
+  assert.equal(result.windows.has('pinned'),false);
+  assert.deepEqual(Array.from(result.windows.get('other'),i=>i.issueId),['0']);
+});
+
 test('full-arc promotion survives switching back to smart, stale deletion and manual replacements are safe',async () => {
   let state = {items:[],sizes:new Map()};
   const store = create({
@@ -262,7 +279,9 @@ test('startup gate, offline delay, automatic replenishment, pause and explicit r
   runInNewContext(scriptSource('smart'),context);
   context.PanelSmart.refresh();
   assert.equal(task,null);
+  assert.equal(context.PanelSmart.readingWindow('a').length,0);
   context.PanelSmart.libraryReady();
+  assert.deepEqual(Array.from(context.PanelSmart.readingWindow('a'),i=>i.issueId),['1','2','3','5','6']);
   await task();
   assert.equal(items.length,0);
   context.navigator.onLine = true;
@@ -280,6 +299,7 @@ test('startup gate, offline delay, automatic replenishment, pause and explicit r
   await task();
   assert.deepEqual(items.map(i => i.issueId),['2','3','5','6','7']);
   controls['#smartPause'].onclick();
+  assert.equal(context.PanelSmart.readingWindow('a').length,0);
   marks.add('2');
   events.online();
   events['panel:arcs']();

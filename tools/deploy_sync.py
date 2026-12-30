@@ -24,17 +24,17 @@ import publish_library
 PROJECT = Path(__file__).resolve().parents[1]
 WEB_FILES = ("icon-192.png", "icon-512.png", "icon-maskable.png",
              "manifest.webmanifest", "index.html", "sw.js")
+API_FILES = ("sync/server.cjs", "sync/client.js", "sync/translation.cjs",
+             "sync/preparation.cjs", "sync/reviewed.cjs")
 SOURCES = {
     "compose.yaml": "deploy/compose.yaml",
     "default.conf": "deploy/default.conf",
-    "sync/server.cjs": "sync/server.cjs",
-    "sync/client.js": "sync/client.js",
-    "sync/translation.cjs": "sync/translation.cjs",
-    "sync/reviewed.cjs": "sync/reviewed.cjs",
+    **{name: name for name in API_FILES},
     **{"public/" + name: "public/" + name for name in WEB_FILES},
 }
 
-REMOTE = publish_library.GUARDS + "\nweb_files=" + repr(["public/"+s for s in WEB_FILES]) + r"""
+REMOTE = (publish_library.GUARDS + "\napi_files=" + repr(API_FILES) +
+          "\nweb_files=" + repr(["public/"+s for s in WEB_FILES])) + r"""
 import base64, fcntl, time, urllib.request, urllib.error
 
 request = json.load(sys.stdin)
@@ -46,7 +46,6 @@ compose = ['docker','compose','-p','panel-comics']
 address = 'http://192.168.50.10:8731'
 catalog = library/'index.json'
 page = 'public/index.html'
-api_files = ['sync/server.cjs','sync/client.js','sync/translation.cjs','sync/reviewed.cjs']
 files = ['compose.yaml','default.conf',*api_files,*web_files]
 preserved = {*web_files,api_files[1]} if request['server_only'] else set()
 require(set(files)-preserved==set(request['files']), 'Unexpected release contents')
@@ -107,10 +106,11 @@ def check_catalog():
                 'Incomplete book: '+key)
     return data
 
+def api_mounts(base):
+    return [(base/name, '/app/'+Path(name).name) for name in api_files]
+
 def check_api_files(cid, base):
-    for local, inside in [(catalog,'/library/index.json'),(base/api_files[0],'/app/server.cjs'),
-                          (base/api_files[1],'/app/client.js'),(base/api_files[2],'/app/translation.cjs'),
-                          (base/api_files[3],'/app/reviewed.cjs')]:
+    for local, inside in [(catalog,'/library/index.json'), *api_mounts(base)]:
         require(command('docker','exec',cid,'sha256sum',inside).split()[0]==sha(read(local)),
                 'Container mount mismatch: '+inside)
 
@@ -191,10 +191,8 @@ for (const [url,cache,type] of [
         api_id=run('progress','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges',
                    '-e','HOST=0.0.0.0','-e','DB=:memory:','-e','CATALOG=/library/index.json',
                    '-v',str(library)+':/library:ro',
-                   '-v',str(stage/api_files[0])+':/app/server.cjs:ro',
-                   '-v',str(stage/api_files[1])+':/app/client.js:ro',
-                   '-v',str(stage/api_files[2])+':/app/translation.cjs:ro',
-                   '-v',str(stage/api_files[3])+':/app/reviewed.cjs:ro',node,'node','/app/server.cjs')
+                   *(arg for local,inside in api_mounts(stage) for arg in ('-v',f'{local}:{inside}:ro')),
+                   node,'node','/app/server.cjs')
         check_api_files(api_id,stage)
         print('Node/SQLite',command('docker','exec',api_id,'node','-p',
               'process.version+" / "+process.versions.sqlite'),flush=True)

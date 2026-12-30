@@ -7,7 +7,7 @@ const {join} = require('node:path');
 const {setTimeout:pause} = require('node:timers/promises');
 const server = require('./server.cjs');
 
-async function setup(t,run,withKeyFile=false,detect,scheduleResume) {
+async function setup(t,run,withKeyFile=false,detect,scheduleResume,preparePanels) {
   const dir = mkdtempSync(join(tmpdir(),'panel-translation-'));
   const catalog = join(dir,'index.json');
   const keyFile = withKeyFile ? join(dir,'mock-secret') : undefined;
@@ -24,7 +24,9 @@ async function setup(t,run,withKeyFile=false,detect,scheduleResume) {
   t.after(async()=>{ await close();rmSync(dir,{recursive:true,force:true}); });
   const restart = async()=>{
     await close();
-    api = server(':memory:',catalog,{dir:run||detect?join(dir,'cache'):null,run,keyFile,detect,scheduleResume});
+    api = server(':memory:',catalog,{
+      dir:run||detect?join(dir,'cache'):null,run,keyFile,detect,scheduleResume,preparePanels
+    });
     await new Promise(resolve=>api.listen(0,'127.0.0.1',resolve));
   };
   await restart();
@@ -73,6 +75,201 @@ function publish(testBook,n,bytes,dialogues=[]) {
   writeFileSync(manifest,JSON.stringify({id:'book',pages:{[n]:row}}));
   return {output,manifest,row,revision};
 }
+
+async function preparation(t,prepare) {
+  const panels=[], requests=[], translated=[], detected=[];
+  const book=await setup(t,async(input,out)=>{
+    const n=readFileSync(input)[2];
+    translated.push(n);
+    saveGeometry(input,out.replace(/\.jpg$/,'.geometry.json'),[]);
+    writeFileSync(out,picture(n+10));
+  },false,async(input,out)=>{
+    detected.push(readFileSync(input)[2]);
+    saveGeometry(input,out,[]);
+  },undefined,async({id,page},signal)=>{
+    panels.push(page);
+    requests.push([id,page]);
+    const result=await prepare?.(page,signal);
+    return result ?? {status:200,data:{
+      sha256:sha(readFileSync(join(book.dir,id,page+'.jpg'))),panels:[{x:0,y:0,w:1,h:1}]
+    }};
+  });
+  for (const n of [1,2,3,4]) writeFileSync(book.source(n),picture(n));
+  // Только наблюдаем за результатом. Опрос /dialogues сам мог бы запустить распознавание.
+  const prepared=pages=>t.waitFor(()=>{
+    for (const n of pages) {
+      const digest=sha(picture(n));
+      const result=JSON.parse(readFileSync(join(book.dir,'cache',digest+'.geometry.json'),'utf8'));
+      assert.deepEqual(result,{sha256:digest,dialogues:[]});
+    }
+  });
+  return {...book,panels,requests,translated,detected,prepared};
+}
+
+test('reading prepares the current page first and translates only explicitly requested pages',async t=>{
+  const {post,wait,prepared,panels,translated,detected}=await preparation(t);
+  const prepare={first:1,last:3,current:2};
+  assert.equal((await post({intent:'reading',pages:[2],priority:2,prepare})).status,200);
+  await prepared([1,2,3]);
+  await wait({ready:[2]});
+  assert.equal(panels[0],2);
+  assert.deepEqual([...panels].sort(),[1,2,3]);
+  assert.deepEqual(translated,[2]);
+  assert.deepEqual([...detected].sort(),[1,3]);
+});
+
+test('smart preparation without a translation request keeps gaps and skips reviewed pages',async t=>{
+  const book=await preparation(t);
+  const {revision}=publish(book,3,picture(13));
+  const request={intent:'smart',pages:[],prepare:{pages:[1,3,4]}};
+  assert.equal((await book.post(request)).status,200);
+  await book.prepared([1,4]);
+  await book.wait({ready:[3],revisions:{3:revision}});
+  assert.deepEqual(book.panels,[1,4]);
+  assert.deepEqual(book.detected,[1,4]);
+  assert.deepEqual(book.translated,[]);
+});
+
+test('invalid preparation cannot schedule either provider or detector',async t=>{
+  const {post,wait,panels,translated,detected}=await preparation(t);
+  const range={first:1,last:3,current:2};
+  const reading={intent:'reading',pages:[1]};
+  for (const body of [
+    {intent:'reading',pages:[]},{intent:'smart',pages:[]},
+    {page:1,prepare:range},{pages:[1],prepare:range},
+    {...reading,prepare:range,retry:true},{...reading,pages:[4],prepare:range},
+    {intent:'smart',pages:[2],prepare:{pages:[1,3]}},
+    ...[null,{},[],{pages:[1]},{...range,current:4},{...range,first:0},
+      {...range,last:5},{...range,current:1.5},{...range,first:3,last:2},
+      {...range,current:'1'},{...range,extra:1}].map(prepare=>({...reading,prepare})),
+    ...[range,{pages:[]},{pages:[0]},{pages:[5]},{pages:[1,1]},{pages:[1,'2']}]
+      .map(prepare=>({intent:'smart',pages:[1],prepare}))
+  ]) assert.equal((await post(body)).status,400,JSON.stringify(body));
+  await wait({});
+  assert.deepEqual({panels,translated,detected},{panels:[],translated:[],detected:[]});
+});
+
+for (const last of [3,2]) {
+  test('paused preparation resumes after an interrupted Jev call through page '+last,async t=>{
+    const started=Promise.withResolvers();
+    const book=await preparation(t,async(n,signal)=>{
+      if (n!==2 || book.panels.length!==1) return;
+      started.resolve();
+      await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
+      return {status:503};
+    });
+    const request={intent:'reading',pages:[],prepare:{first:2,last,current:2}};
+    assert.equal((await book.post(request)).status,200);
+    await started.promise;
+    assert.equal((await book.post({paused:true})).status,200);
+    await book.restart();
+    assert.equal((await (await book.get()).json()).paused,true);
+    assert.equal((await book.post(request)).status,409);
+    assert.deepEqual(book.panels,[2]);
+    assert.equal((await book.post({paused:false})).status,200);
+    const expected=last===3 ? [2,3] : [2];
+    await book.prepared(expected);
+    assert.deepEqual(book.panels,expected);
+    assert.deepEqual([...book.detected].sort(),expected);
+    assert.deepEqual(book.translated,[]);
+    await book.wait({});
+  });
+}
+
+test('keyless preparation without DeepL resumes on startup before any HTTP request',async t=>{
+  const started=Promise.withResolvers(),panels=[],detected=[];
+  const book=await setup(t,null,false,async(input,out)=>{
+    saveGeometry(input,out,[]);
+    detected.push(input);
+  },undefined,async({page},signal)=>{
+    panels.push(page);
+    if (panels.length===1) {
+      started.resolve();
+      await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
+    }
+    return {status:503,disabled:true,seconds:3600};
+  });
+  assert.equal((await book.get()).status,503);
+  const prepare={first:1,last:2,current:1};
+  assert.equal((await book.post({intent:'reading',pages:[],prepare})).status,200);
+  await started.promise;
+  await book.restart();
+  await t.waitFor(()=>assert.equal(detected.length,2));
+  assert.deepEqual(panels,[1,2]);
+  assert.deepEqual([...detected].sort(),[book.source(1),book.source(2)]);
+  assert.equal((await book.get()).status,503);
+});
+
+test('reading preparation takes the next slot while another book is being prepared',async t=>{
+  const started=Promise.withResolvers(),release=Promise.withResolvers();
+  const book=await preparation(t,async n=>{
+    if (n===2) { started.resolve(); await release.promise; }
+  });
+  mkdirSync(join(book.dir,'other'));
+  writeFileSync(join(book.dir,'other','1.jpg'),picture(9));
+  assert.equal((await book.post({intent:'smart',pages:[],prepare:{pages:[2,3,4]}})).status,200);
+  await started.promise;
+  try {
+    const prepare={first:1,last:1,current:1};
+    assert.equal((await book.post({id:'other',intent:'reading',pages:[],prepare})).status,200);
+    assert.deepEqual(book.requests,[['book',2]]);
+  } finally { release.resolve(); }
+  await book.prepared([2,9,3,4]);
+  assert.deepEqual(book.requests,[['book',2],['other',1],['book',3],['book',4]]);
+  assert.deepEqual(book.translated,[]);
+});
+
+test('preparation only retries busy slots and still detects text on failed or limited pages',async t=>{
+  const outcomes=[
+    {status:429,seconds:0.001},{status:503},{status:503,limited:true,seconds:3600},
+    {status:503,disabled:true,seconds:3600}
+  ];
+  const book=await preparation(t,()=>outcomes.shift());
+  const prepare={pages:[1,2,3]};
+  assert.equal((await book.post({intent:'smart',pages:[],prepare})).status,200);
+  await book.prepared(prepare.pages);
+  assert.deepEqual(book.panels,[1,1,2,3]);
+  assert.deepEqual(book.detected,prepare.pages);
+  assert.deepEqual(book.translated,[]);
+});
+
+test('repeating a preparation plan after restart cannot replay an uncertain Jev charge',async t=>{
+  const book=await preparation(t,n=>n===1 ? {status:503} : undefined);
+  const submit=pages=>book.post({intent:'smart',pages:[],prepare:{pages}});
+  assert.equal((await submit([1,2])).status,200);
+  await book.prepared([1,2]);
+  await book.restart();
+  assert.equal((await submit([1,3])).status,200);
+  await book.prepared([3]);
+  assert.deepEqual(book.panels,[1,2,3]);
+  assert.deepEqual(book.detected,[1,2,3]);
+  writeFileSync(book.source(1),picture(8));
+  assert.equal((await submit([1,4])).status,200);
+  await book.prepared([8,4]);
+  assert.deepEqual(book.panels,[1,2,3,1,4]);
+  assert.deepEqual(book.detected,[1,2,3,8,4]);
+  assert.deepEqual(book.translated,[]);
+});
+
+test('queued preparation rechecks editorial layouts and changed originals before a provider call',async t=>{
+  const started=Promise.withResolvers(),release=Promise.withResolvers();
+  const book=await preparation(t,async n=>{
+    if (n===1) { started.resolve(); await release.promise; }
+  });
+  const prepare={first:1,last:4,current:1};
+  assert.equal((await book.post({intent:'reading',pages:[],prepare})).status,200);
+  await started.promise;
+  try {
+    const {manifest,row}=publish(book,2,picture(12));
+    const drawing={source:row.source,frames:[[0,0,10000,10000]]};
+    writeFileSync(manifest,JSON.stringify({id:'book',pages:{2:drawing}}));
+    writeFileSync(book.source(3),picture(8));
+  } finally { release.resolve(); }
+  await book.prepared([1,4]);
+  assert.deepEqual(book.panels,[1,4]);
+  assert.deepEqual(book.detected,[1,4]);
+  assert.deepEqual(book.translated,[]);
+});
 
 test('editorial layout is read-only, scoped by edition and source, and independent of translated JPEGs',async t=>{
   let calls = 0;
@@ -208,6 +405,28 @@ test('bad editorial frames never invalidate an existing translation or leak arbi
     assert.deepEqual((await (await book.get('/book/layout')).json()).pages,{});
     assert.equal((await book.get('/book/1.jpg')).status,200);
   }
+});
+
+test('a reviewed page allows keyless preparation of other pages without offering paid translation',async t=>{
+  const panels = [], detected = [];
+  const book = await setup(t,null,false,async(input,out)=>{
+    detected.push(readFileSync(input)[2]);
+    saveGeometry(input,out,[]);
+  },undefined,async({page})=>panels.push(page));
+  writeFileSync(book.source(1),picture(1));
+  writeFileSync(book.source(2),picture(2));
+  publish(book,1,picture(11));
+  const state = await book.get();
+  assert.equal(state.status,200);
+  assert.equal(state.headers.get('x-panel-translation'),'disabled');
+  assert.deepEqual((await state.json()).ready,[1]);
+  const prepare = {first:1,last:2,current:2};
+  assert.equal((await book.post({intent:'reading',pages:[2],prepare})).status,503);
+  const response = await book.post({intent:'reading',pages:[],prepare});
+  assert.equal(response.status,200);
+  assert.deepEqual(await response.json(),{ready:[],pending:[],failed:[]});
+  await t.waitFor(()=>assert.deepEqual(detected,[2]));
+  assert.deepEqual(panels,[2]);
 });
 
 test('reviewed pages, metadata and revisions remain available without a key or a worker',async t=>{

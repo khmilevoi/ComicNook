@@ -226,74 +226,92 @@ module.exports = function createJev(db,catalog,readCatalog,{
     return result;
   }
 
-  async function handle(res,body,headers) {
+  async function resolvePanels(body,background,expected,signal) {
     const {id,page}=body || {};
-    const background=headers['x-panel-background']==='1';
-    const expected=headers['x-panel-sha256'];
-    const fail=(status,seconds)=>res.writeHead(status,seconds ? {'Retry-After':String(seconds)} : {}).end();
-    if (!keyFile && !pageLayout) return fail(503,3600);
-    const missing=()=>res.writeHead(404,{'X-Panel-Missing':'1'}).end();
+    const disabled={status:503,seconds:3600,disabled:true};
+    const missing={status:404,missing:true};
+    if (signal?.aborted) return {status:499};
+    if (!keyFile && !pageLayout) return disabled;
     if (!idOK(id) || !Number.isSafeInteger(page) || page<1 ||
         Object.keys(body).length!==2 ||
-        (expected!==undefined && !/^[a-f0-9]{64}$/.test(expected))) return fail(400);
-    if (reading>=(background ? 3 : 4)) return fail(429,3);
+        (expected!==undefined && !/^[a-f0-9]{64}$/.test(expected))) return {status:400};
+    if (reading>=(background ? 3 : 4)) return {status:429,seconds:3};
     try {
       let bytes,key;
       reading++;
       try {
-        if (!(page<=readCatalog().get(id))) return missing();
+        if (!(page<=readCatalog().get(id))) return missing;
         // Старые клиенты и фоновые запросы могут прийти раньше GET layout.
         // Не записываем редакторские рамки в общий кэш модели.
         const ready = await pageLayout?.(id,page);
         if (ready) {
           const {sha256,panels} = ready;
-          if (expected && expected!==sha256) return fail(409);
-          return res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'})
-            .end(JSON.stringify({panels,version,sha256,editorial:true}));
+          if (expected && expected!==sha256) return {status:409};
+          return {status:200,data:{panels,version,sha256,editorial:true}};
         }
-        if (!keyFile) return fail(503,3600);
+        if (!keyFile) return disabled;
         key=(await readFile(keyFile,'utf8').catch(()=>'')).trim();
-        if (!/^[!-~]{1,2048}$/.test(key)) return fail(503,3600);
+        if (!/^[!-~]{1,2048}$/.test(key)) return disabled;
         try {
           bytes=await source(root,id,page);
         } catch (error) {
-          if (error.code==='ENOENT') return missing();
+          if (error.code==='ENOENT') return missing;
           throw error;
         }
       } finally { reading--; }
-      if (res.destroyed) return;
+      if (signal?.aborted) return {status:499};
       const sha256=createHash('sha256').update(bytes).digest('hex');
       // Check the physical JPEG before joining a task, consulting the cache or paying.
-      if (expected && expected!==sha256) return fail(409);
+      if (expected && expected!==sha256) return {status:409};
       const hash=version+':'+sha256;
       const cached=get.get(hash);
       let panels;
       if (cached?.panels) panels=JSON.parse(cached.panels);
+      else if (background && review?.hash===hash) panels=(await review.result).panels;
       else {
         let task=tasks.get(hash);
         if (!task) {
-          if (cooldown>now()) return fail(429,60);
+          if (cooldown>now()) return {status:429,seconds:60};
           // A download can share any running task, but cannot take the last reader slot.
-          if (tasks.size>=(background ? 1 : 2)) return fail(429,3);
+          if (tasks.size>=(background ? 1 : 2)) return {status:429,seconds:3};
           task={readers:new Set()};
           task.result=detect(bytes,sha256,cached?.choice,key,task.readers).finally(()=>tasks.delete(hash));
           tasks.set(hash,task);
         }
-        task.readers.add(res);
-        res.once('close',()=>task.readers.delete(res));
-        panels=await task.result;
+        // Уход читателя не отменяет работу, нужную другому клиенту или серверу.
+        const detach=()=>task.readers.delete(detach);
+        task.readers.add(detach);
+        signal?.addEventListener('abort',detach,{once:true});
+        try { panels=await task.result; }
+        finally {
+          signal?.removeEventListener('abort',detach);
+          detach();
+        }
       }
-      const data=JSON.stringify({panels,version,sha256});
-      res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'}).end(data);
+      return {status:200,data:{panels,version,sha256}};
     } catch (error) {
       if (error instanceof BudgetExceeded) {
         const time=new Date(now());
         const next=Date.UTC(time.getUTCFullYear(),time.getUTCMonth()+1,1);
-        return fail(503,Math.min(86400,Math.ceil((next-time)/1000)));
+        return {status:503,seconds:Math.min(86400,Math.ceil((next-time)/1000)),limited:true};
       }
-      fail(503,60);
+      // Запрос мог быть оплачен. Не планируем автоматический повтор.
+      return {status:503};
     }
   }
+  async function handle(res,body,headers) {
+    const controller=new AbortController();
+    res.once('close',()=>controller.abort());
+    const background=headers['x-panel-background']==='1';
+    const result=await resolvePanels(body,background,headers['x-panel-sha256'],controller.signal);
+    if (res.destroyed || controller.signal.aborted) return;
+    if (result.data) return res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'})
+      .end(JSON.stringify(result.data));
+    const seconds=result.seconds ?? (result.status===503 ? 60 : undefined);
+    const extra=result.missing ? {'X-Panel-Missing':'1'} : seconds ? {'Retry-After':String(seconds)} : {};
+    res.writeHead(result.status,extra).end();
+  }
+  handle.background=(body,signal)=>resolvePanels(body,true,undefined,signal);
   handle.detailed=detailed;
   return handle;
 };

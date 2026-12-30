@@ -248,6 +248,15 @@ module.exports = function createJev(db,catalog,readCatalog,{
   }
   handle.background=(body,signal)=>resolvePanels(body,true,undefined,signal);
   handle.detailed=detailed;
+  // Чтение готовых кадров не запускает распознавание или платные запросы.
+  handle.cachedPanels=sha256=>{
+    const row=get.get(version+':'+sha256);
+    if (!row?.panels) return;
+    try {
+      const panels=JSON.parse(row.panels);
+      if (Array.isArray(panels) && panels.length) return panels;
+    } catch { /* Повреждённый кеш не блокирует перевод. */ }
+  };
   return handle;
 };
 

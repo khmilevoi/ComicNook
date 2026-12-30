@@ -15,4 +15,4 @@ RUN pip install --no-cache-dir -r /tmp/requirements.txt
 FROM python-base
 COPY --from=build /opt/venv /opt/venv
 WORKDIR /app
-COPY worker.py comic_page.py /app/translation/
+COPY worker.py comic_page.py reading-order.js order.cjs /app/translation/

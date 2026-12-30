@@ -21,12 +21,12 @@ export default defineConfig(({ isPreview }) => ({
       name: 'panel-dev',
       async configureServer(server) {
         await buildPanel();
-        const inputs = [resolve('src'), resolve('sync/client.js')];
+        const inputs = [resolve('src'), resolve('sync/client.js'), resolve('translation/reading-order.js')];
         server.watcher.add(inputs);
         let pending = Promise.resolve();
         server.watcher.on('change', (file) => {
           const path = resolve(file);
-          if (path !== inputs[1] && !path.startsWith(inputs[0] + sep)) return;
+          if (!inputs.includes(path) && !path.startsWith(inputs[0] + sep)) return;
           pending = pending.then(buildPanel).catch((error) => {
             server.config.logger.error(error.stack);
           });

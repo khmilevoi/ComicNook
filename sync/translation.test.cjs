@@ -364,6 +364,46 @@ test('layout-only releases leave paid state independent and geometry follows man
   assert.equal(calls,1);
 });
 
+test('worker receives reviewed frames on stdin and only explicitly ordered text',async t=>{
+  const {source,get,post,wait,dir,keyFile} = await setup(t,null,true,async()=>{});
+  const worker = join(dir,'layout.py');
+  const env = {PANEL_TRANSLATION_WORKER:worker,
+    PANEL_TRANSLATION_PYTHON:process.platform==='win32'?'python':'python3'};
+  for (const [name,value] of Object.entries(env)) {
+    const previous = process.env[name];
+    t.after(()=>{
+      if (previous===undefined) delete process.env[name];
+      else process.env[name] = previous;
+    });
+    process.env[name] = value;
+  }
+  writeFileSync(worker,`
+import json, os, sys
+assert os.environ["PANEL_READING_LAYOUT"] == "stdin"
+with open(sys.argv[2], "w") as out:
+    json.dump([os.environ["PANEL_NODE"], json.load(sys.stdin)], out)
+`);
+  writeFileSync(keyFile,'mock');
+  const frames = [[0,0,5000,10000],[5000,0,10000,10000]];
+  const panels = [{x:0,y:0,w:.5,h:1},{x:.5,y:0,w:.5,h:1}];
+  const dialogues = [{x:.2,y:.6,w:.1,h:.1},{x:.5,y:.1,w:.1,h:.1}];
+  const pages = {};
+  for (const n of [1,2,3]) {
+    writeFileSync(source(n),picture(n));
+    pages[n] = {source:sha(picture(n)),frames,dialogues,options:{ordered:n!==2}};
+  }
+  pages[3].source = sha(picture(4));
+  const location = join(dir,'cache','reviewed','book');
+  mkdirSync(location,{recursive:true});
+  writeFileSync(join(location,'manifest.json'),JSON.stringify({id:'book',pages}));
+  assert.equal((await post({pages:[1,2,3],intent:'reading'})).status,200);
+  await wait({ready:[1,2,3]});
+  const layout = async n=>(await get('/book/'+n+'.jpg')).json();
+  assert.deepEqual(await layout(1),[process.execPath,{panels,dialogues}]);
+  assert.deepEqual(await layout(2),[process.execPath,{panels}]);
+  assert.deepEqual(await layout(3),[process.execPath,{}]);
+});
+
 test('a reviewed overview has zero stops, optional flags and no dependency on a JPEG',async t=>{
   const book = await setup(t,null,false,async()=>{throw Error();});
   for (const n of [1,2,3]) writeFileSync(book.source(n),picture(n));

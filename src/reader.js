@@ -379,8 +379,16 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
     canvas.width = 0;
     return pixels;
   }
-  // Model boxes may arrive after the worker released the bitmap. Keep only
-  // the measured fractions, including unsuccessful measurements, on resize.
+  // Для букв и перемычек между облачками используем один растр оригинала.
+  // При смене страницы кэш не удерживает прежнее изображение в памяти.
+  const rasters = new WeakMap();
+  function dialoguePixels() {
+    if (!rasters.has(image)) {
+      try { rasters.set(image,pagePixels(1500)); }
+      catch { rasters.set(image,null); } // Браузер может запретить чтение холста.
+    }
+    return rasters.get(image);
+  }
   const measurements = new WeakMap();
   function measureDialogues(boxes,pixels) {
     const detector = window.DialogueDetector;
@@ -394,7 +402,8 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
         const key = [x,y,w,h].join(',');
         if ('letterHeight' in box) cache.set(key,{letterHeight:box.letterHeight});
         if (!cache.has(key)) {
-          pixels ||= pagePixels(1500);
+          pixels ||= dialoguePixels();
+          if (!pixels) return boxes;
           // Local detection already checked the pixels. Check model and
           // translation boxes here too, including those saved offline.
           const label = !pageLayout && box.detected && detector.barcodeLabel?.(pixels,box);
@@ -409,11 +418,12 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
       return boxes;
     }
   }
-  function detectFrames(cache, detector, size) {
+  function detectFrames(cache, detector) {
     const key = pagePath(current);
     if (cache.has(key)) return cache.get(key);
     try {
-      const pixels = pagePixels(size);
+      const pixels = cache === dialogueCache ? dialoguePixels() : pagePixels(800);
+      if (!pixels) return [];
       const boxes = detector.detect(pixels);
       const result = cache === dialogueCache ? measureDialogues(boxes,pixels) : boxes;
       remember(cache,key,result);
@@ -444,11 +454,11 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
       text = measureDialogues(pageLayout.dialogues);
     } else if (dialogues.checked) {
       const local = window.PanelAnalysis ? dialogueCache.get(pagePath(current)) :
-        window.DialogueDetector && detectFrames(dialogueCache,window.DialogueDetector,1500);
+        window.DialogueDetector && detectFrames(dialogueCache,window.DialogueDetector);
       const candidates = measureDialogues(combineDialogues(pageDialogues || translationBoxes,local || []));
       if (!coverNoise(candidates)) text = candidates;
     }
-    return readingSteps({panels,dialogues:text,editorial:pageLayout?.editorial,
+    return readingSteps({panels,dialogues:text,editorial:pageLayout?.editorial,pixels:dialoguePixels,
       width:paper.clientWidth,height:paper.clientHeight,
       pageWidth:image.naturalWidth,pageHeight:image.naturalHeight});
   }
@@ -744,7 +754,7 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
     if (!panels.length && serverFrames.has(layoutKey)) panels = serverFrames.get(layoutKey);
     const service = window.PanelAnalysis;
     if (!service || ((serverFrames.has(layoutKey) || frameCache.has(key)) && (!speech || dialogueCache.has(key)))) {
-      panels = serverFrames.get(layoutKey) || (service ? frameCache.get(key) : detectFrames(frameCache,window.PanelDetector,800));
+      panels = serverFrames.get(layoutKey) || (service ? frameCache.get(key) : detectFrames(frameCache,window.PanelDetector));
       return;
     }
     // Keep the decoded page visible. A late result must not affect a newer

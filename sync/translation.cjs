@@ -16,25 +16,28 @@ const failureCodes = new Set(['auth','quota','unavailable','invalid','too_large'
 const failureReason = value=>failureCodes.has(value) ? value : 'processing';
 const legacyError = reason=>serviceErrors.has(reason) ? 'unavailable' : reason;
 
-function runWorker(input,output,signal,detailed=false,detectOnly=false) {
+function runWorker(input,output,signal,detailed=false,layout={},detectOnly=false) {
   const python = process.env.PANEL_TRANSLATION_PYTHON || 'python3';
   const worker = process.env.PANEL_TRANSLATION_WORKER || join(__dirname,'../translation/worker.py');
   return new Promise((ok,fail)=>{
     const args = [input,output];
     if (detectOnly) args.unshift(detailed?'--refine-dialogues':'--dialogues');
     else if (detailed) args.unshift('--refine');
-    const env = {...process.env};
+    const env = {...process.env,PANEL_READING_LAYOUT:'stdin',PANEL_NODE:process.execPath};
     if (detectOnly) {
       delete env.DEEPL_AUTH_KEY;
       delete env.DEEPL_AUTH_KEY_FILE;
     }
-    execFile(python,['-B',worker,...args],{
+    const child = execFile(python,['-B',worker,...args],{
       windowsHide:true,timeout:180000,maxBuffer:65536,signal,env
     },(err,_,stderr)=>{
       if (!err) return ok();
       // Do not expose subprocess diagnostics, input or credentials.
       fail(Error(stderr.trim().split(/\r?\n/).at(-1)));
     });
+    // Геометрия может превышать предел аргументов процесса. Если воркер
+    // завершился до чтения, ошибку обработает callback execFile.
+    child.stdin?.on('error',()=>{}).end(JSON.stringify(layout));
   });
 }
 
@@ -117,7 +120,8 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
   const cache = resolve(dir);
   const manual = reviewed(root,cache,geometry);
   const run = options.run || runWorker;
-  const detect = options.detect || ((input,dest,signal,detailed)=>runWorker(input,dest,signal,detailed,true));
+  const detect = options.detect || ((input,dest,signal,detailed,layout)=>
+    runWorker(input,dest,signal,detailed,layout,true));
   mkdirSync(cache,{recursive:true,mode:0o700});
   const queueFile = join(cache,'queue.sqlite');
   const db = new DatabaseSync(queueFile);
@@ -157,6 +161,15 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
   const signal = new AbortController();
   const file = (id,n)=>join(root,id,n+'.jpg');
   const output = hash=>join(cache,hash+'.jpg');
+  async function readingLayout(id,n,hash,panels,readerPanels) {
+    const page = await manual.pageLayout(id,n);
+    if (signal.signal.aborted) throw Error('interrupted');
+    if (page?.sha256===hash) {
+      return page.ordered ? {panels:page.panels,dialogues:page.dialogues} : {panels:page.panels};
+    }
+    const frames = panels ?? options.cachedPanels?.(hash) ?? readerPanels;
+    return frames?.length ? {panels:frames} : {};
+  }
   function stamp(id,n) {
     try {
       if (!lstatSync(join(root,id)).isDirectory()) return null;
@@ -231,7 +244,9 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
       if (signal.signal.aborted || stamp(id,n)!==version) return;
       const marker = geometryFile(hash);
       if (!readGeometry(marker,hash)) {
-        await detect(input,marker,signal.signal);
+        const layout = await readingLayout(id,n,hash);
+        if (signal.signal.aborted || stamp(id,n)!==version) return;
+        await detect(input,marker,signal.signal,false,layout);
         if (!readGeometry(marker,hash)) throw Error('processing');
       }
       recent.set(key,{hash});
@@ -246,19 +261,19 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
   // Manual refinements use the same CPU slot as ordinary work. They must never
   // replay on restart or hide an existing translation while a new one is built.
   const refinements = new Map();
-  function refine({id,page:n,sha256:hash}) {
+  function refine({id,page:n,sha256:hash,panels,readerPanels}) {
     if (!idOK(id) || !Number.isSafeInteger(n) || n<1 || !/^[a-f0-9]{64}$/.test(hash) ||
         !(readCatalog()?.get(id)>=n)) return Promise.reject(Error('invalid'));
     const key = id+'/'+n+':'+hash;
     if (refinements.has(key)) return refinements.get(key).promise;
     if (signal.signal.aborted || refinements.size>=4) return Promise.reject(Error('busy'));
-    const request = {...Promise.withResolvers(),id,n,hash};
+    const request = {...Promise.withResolvers(),id,n,hash,panels,readerPanels};
     refinements.set(key,request);
     kick(false);
     return request.promise;
   }
   const digest = data=>createHash('sha256').update(data).digest('hex');
-  async function improve({id,n,hash}) {
+  async function improve({id,n,hash,panels,readerPanels}) {
     const version = stamp(id,n);
     const input = file(id,n);
     const valid = ()=>!signal.signal.aborted && version && stamp(id,n)===version &&
@@ -269,6 +284,7 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
     const target = output(hash);
     before.dialogues = readGeometry(geometryFile(hash),hash) ?? null;
     if (existsSync(target)) before.revision = digest(await files.readFile(target));
+    const layout = await readingLayout(id,n,hash,panels,readerPanels);
     const page = await manual.page(id,n);
     if (page) {
       if (page.source!==hash) throw Error('invalid');
@@ -283,14 +299,14 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
     const tmp = output(name);
     try {
       if (skip) {
-        await detect(input,marker,signal.signal,true);
+        await detect(input,marker,signal.signal,true,layout);
         result.error = skip;
       } else {
         // Guard any ordinary queued job for this source against a second charge.
         consumeRetry.run(hash);
         claim.run(hash);
         try {
-          await run(input,tmp,signal.signal,true);
+          await run(input,tmp,signal.signal,true,layout);
           if (!lstatSync(tmp,{throwIfNoEntry:false})?.size) throw Error('processing');
         } catch (e) {
           if (signal.signal.aborted) throw Error('interrupted',{cause:e});
@@ -382,6 +398,7 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
           if (!(readCatalog()?.get(id) >= n) || stamp(id,n)!==version) throw Error('invalid');
           const input = file(id,n);
           hash = digest(await files.readFile(input));
+          const layout = await readingLayout(id,n,hash);
           // A reviewed JPEG may arrive while reading the original. Check it
           // after the last asynchronous read, before claiming billable work.
           if (signal.signal.aborted) return;
@@ -406,7 +423,7 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
             }
             if (!claimed) throw Error(attempted.get(hash).error || 'missing');
             set('running',hash);
-            await run(input,output(hash),signal.signal);
+            await run(input,output(hash),signal.signal,false,layout);
             if (!existsSync(output(hash))) throw Error('processing');
             delay = 30000;
             record.run(null,hash);

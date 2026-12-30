@@ -89,7 +89,6 @@ class ComicPage:
             elif block.bubble_xyxy is not None and block.lines:
                 # The detector and line finder agree, even if OCR missed a short reply.
                 self.unread_bubbles.append(block)
-        self.blocks.sort(key=lambda block: (block.xyxy[1], block.xyxy[0]))
         self.inpainter = None
 
     def restore_art(self, image, mask, bounds):

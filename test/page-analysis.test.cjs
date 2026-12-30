@@ -23,7 +23,7 @@ async function setup(t,gate,layoutFailure=false) {
   mkdirSync(join(dir,'sample'));
   writeFileSync(join(dir,'sample','1.jpg'),original);
   writeFileSync(catalog,JSON.stringify([{id:'sample',title:'Test',pages:2}]));
-  const calls = [];
+  const calls = [], layouts = [];
   const geometry = {
     prepare(bytes,signal,detailed) {
       calls.push(['panels',detailed]);
@@ -32,8 +32,9 @@ async function setup(t,gate,layoutFailure=false) {
     },
     apply:()=>panels
   };
-  const translation = {dir:join(dir,'ru'),async run(input,output,signal,detailed) {
+  const translation = {dir:join(dir,'ru'),async run(input,output,signal,detailed,layout) {
     calls.push(['translate',detailed]);
+    layouts.push(layout);
     await gate;
     writeFileSync(output,Buffer.concat([original,Buffer.from([calls.length])]));
     writeFileSync(output.replace(/\.jpg$/,'.geometry.json'),JSON.stringify({sha256,dialogues}));
@@ -64,7 +65,9 @@ async function setup(t,gate,layoutFailure=false) {
     assert.fail('Manual job did not finish');
   }
   const rows = ()=>db.prepare('SELECT * FROM page_analysis_requests ORDER BY rowid').all();
-  return {post,submit,result,rows,calls,url,dir};
+  const cache = (hash,frames)=>db.prepare('INSERT OR REPLACE INTO jev_cache(hash,panels) VALUES (?,?)')
+    .run('jev-1.16.0:layout-3:'+hash,JSON.stringify(frames));
+  return {post,submit,result,rows,calls,layouts,cache,url,dir};
 }
 
 test('manual analysis of a reviewed translation preserves it without using either provider',async t=>{
@@ -85,7 +88,8 @@ test('manual analysis of a reviewed translation preserves it without using eithe
 });
 
 test('layout-only pages bypass Jev and can still be translated on request',async t=>{
-  const {post,submit,result,calls,dir} = await setup(t,null);
+  const {post,submit,result,calls,dir,layouts,cache} = await setup(t,null);
+  cache(sha256,panels);
   const location = join(dir,'ru','reviewed','sample');
   mkdirSync(location,{recursive:true});
   const frames = [[0,0,10000,10000,0,0,10000,0,9000,10000,0,10000]];
@@ -104,11 +108,12 @@ test('layout-only pages bypass Jev and can still be translated on request',async
   assert.deepEqual(report.dialogues,authored);
   assert.ok(report.revision);
   assert.deepEqual(calls,[['translate',true]]);
+  assert.deepEqual(layouts,[{panels:expected,dialogues:authored}]);
 });
 
 test('one manual job per pending page, then an independent comparison for every repeat',async t=>{
   const gate = Promise.withResolvers();
-  const {post,submit,result,rows,calls,url} = await setup(t,gate.promise);
+  const {post,submit,result,rows,calls,url,layouts} = await setup(t,gate.promise);
   const sync = await post({changes:[]},'progress');
   assert.equal(sync.headers.get('X-Panel-Analysis'),'1');
   assert.deepEqual(rows(),[]);
@@ -137,15 +142,56 @@ test('one manual job per pending page, then an independent comparison for every 
   assert.deepEqual(JSON.parse(b.translation_json).before,{dialogues,revision:first.revision});
   assert.equal(calls.length,4);
   assert.ok(calls.every(([,detailed])=>detailed));
+  assert.deepEqual(layouts,[{panels},{panels}]);
 });
 
-test('a failed layout leaves detailed dialogue and translation results available',async t=>{
-  const {submit,result,rows} = await setup(t,null,true);
+test('failed layout uses only matching cached or reader frames and still translates without them',async t=>{
+  const {submit,result,rows,layouts,cache} = await setup(t,null,true);
+  cache('b'.repeat(64),panels);
   const report = await result(await submit());
   assert.equal(report.status,'partial');
   assert.deepEqual(report.dialogues,dialogues);
   assert.ok(report.revision);
   assert.deepEqual(JSON.parse(rows()[0].layout_json),{error:'failed'});
+  assert.deepEqual(layouts,[{}]);
+  await result(await submit({...body,sha256}));
+  assert.deepEqual(layouts[1],{panels:[full]});
+  cache(sha256,panels);
+  await result(await submit({...body,sha256}));
+  assert.deepEqual(layouts[2],{panels});
+});
+
+test('queued translations read cached frames without starting a layout request',async t=>{
+  const {post,calls,layouts,cache,url} = await setup(t,null);
+  cache(sha256,panels);
+  assert.equal((await post({id:'sample',page:1},'translation')).status,202);
+  let status;
+  for (let i=0;i<100;i++) {
+    status = await (await fetch(url+'translation/sample')).json();
+    if (!status.pending.length) break;
+    await wait(10);
+  }
+  assert.deepEqual(status.ready,[1]);
+  assert.deepEqual(calls,[['translate',false]]);
+  assert.deepEqual(layouts,[{panels}]);
+});
+
+test('closing an analysis during layout never starts the translation stage',async t=>{
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const {dir} = await setup(t,null);
+  const db = new DatabaseSync(':memory:');
+  t.after(()=>db.close());
+  let calls = 0;
+  const analysis = require('../sync/analysis.cjs')(db,join(dir,'index.json'),()=>new Map([['sample',2]]),
+    {detailed(){ started.resolve(); return release.promise; }},
+    {refine(){ calls++; return {}; }});
+  const response = {writeHead(code) { assert.equal(code,202);return this; },end(){}};
+  analysis.submit(response,body);
+  await started.promise;
+  analysis.close();
+  release.resolve({panels});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,0);
 });
 
 test('analysis rejects forged requests, invalid bounds and pages, never charges on missing or changed files',async t=>{

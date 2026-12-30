@@ -1,15 +1,22 @@
 """Translate a single local comic page. The caller schedules jobs and owns the JPEG cache."""
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
 import random
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
 
 import requests
+
+NODE = os.environ.get("PANEL_NODE") or shutil.which("node")
+# При запуске Node с изолированным окружением Windows нужен SystemRoot.
+NODE_ENV = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}
 
 
 class WorkerError(Exception):
@@ -150,34 +157,89 @@ def sound_effect(text):
     }
 
 
-def dialogue_boxes(page):
-    """Keep text and optional bubble bounds separate for the reader."""
+def reading_rasters(image, request):
+    """Используем тот же размер растра для каждого детектора, что и читалка."""
+    frames = not request["panels"]
+    bubbles = any("bubble" in box for box in request["dialogues"])
+    if not (frames or bubbles) or not hasattr(image, "__array_interface__"):
+        return
+    from PIL import Image
+    source = Image.fromarray(image)
+
+    def raster(limit, mode, *args):
+        scale = min(1, limit / max(source.size))
+        size = tuple(max(1, int(n * scale + .5)) for n in source.size)
+        small = source if scale == 1 else source.resize(size, Image.Resampling.BILINEAR)
+        data = small.convert(mode, *args).tobytes()
+        return {"width": size[0], "height": size[1], "data": base64.b64encode(data).decode("ascii")}
+
+    if frames:
+        request["framePixels"] = raster(800, "RGBA")
+    if bubbles:
+        # Та же яркость, что при проверке перемычки на холсте читалки.
+        request["pixels"] = raster(1500, "L", (.25, .5, .25, 0))
+
+
+def reading_order(page, boxes, layout):
+    """Локальный модуль читалки получает геометрию, без текста и ключей служб."""
+    if len(boxes) < 2:
+        return list(range(len(boxes)))
+    height, width = page.image.shape[:2]
+    request = {"pageWidth": width, "pageHeight": height, "dialogues": boxes,
+               "panels": layout.get("panels", []), "reviewed": layout.get("dialogues", [])}
+    reading_rasters(page.image, request)
+    if not NODE:
+        raise WorkerError("processing")
+    result = subprocess.run(
+        [NODE, str(Path(__file__).with_name("order.cjs"))],
+        input=json.dumps(request, separators=(",", ":")).encode(),
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=10,
+        env=NODE_ENV,
+    )
+    order = json.loads(result.stdout)
+    if (not isinstance(order, list) or not all(type(i) is int for i in order)
+            or sorted(order) != list(range(len(boxes)))):
+        raise WorkerError("processing")
+    return order
+
+
+def page_order(page, layout):
+    """Одна видимая область может содержать несколько исходных блоков OCR."""
     height, width = page.image.shape[:2]
 
     def rect(bounds):
-        x, y, right, bottom = (
-            round(max(0, min(1, float(value) / size)) * 10000)
-            for value, size in zip(bounds, (width, height, width, height), strict=True)
-        )
+        try:
+            x, y, right, bottom = (
+                round(max(0, min(1, float(value) / size)) * 10000)
+                for value, size in zip(bounds, (width, height, width, height), strict=True)
+            )
+        except (ValueError, TypeError, OverflowError):
+            return None
         if right <= x or bottom <= y:
             return None
         return {"x": x / 10000, "y": y / 10000,
                 "w": (right - x) / 10000, "h": (bottom - y) / 10000}
 
-    boxes = []
-    for block in page.blocks + page.unread_bubbles:
+    boxes, members, hidden = [], [], []
+    for index, block in enumerate(page.blocks + page.unread_bubbles):
         box = rect(block.xyxy)
-        if not box:
+        recognized = index < len(page.blocks)
+        if not box or (block.bubble_xyxy is None and sound_effect(block.text)):
+            if recognized:
+                hidden.append(index)
             continue
         if block.bubble_xyxy is not None:
             bubble = rect(block.bubble_xyxy)
             if bubble:
                 box["bubble"] = bubble
-        elif sound_effect(block.text):
-            continue
         if box not in boxes:
             boxes.append(box)
-    return sorted(boxes, key=lambda box: (box["y"], box["x"]))
+            members.append([])
+        if recognized:
+            members[boxes.index(box)].append(index)
+    order = reading_order(page, boxes, layout)
+    indices = [index for i in order for index in members[i]]
+    return [boxes[i] for i in order], indices + hidden
 
 
 def refined_blocks(image, detect):
@@ -224,27 +286,27 @@ def refined_blocks(image, detect):
     return blocks
 
 
-def save_geometry(source, output, page, detailed=False):
-    boxes = dialogue_boxes(page)
+def save_geometry(source, output, page, boxes, detailed=False):
     with source.open("rb") as handle:
         digest = hashlib.file_digest(handle, "sha256").hexdigest()
     metadata = {"sha256": digest, "dialogues": boxes}
     if detailed:
         metadata["recognized"] = len(page.blocks)
     atomic_write(output, json.dumps(metadata, separators=(",", ":")).encode())
-    return boxes
 
 
-def detect(source, output, detailed=False):
+def detect(source, output, detailed=False, layout=None):
     if source.resolve() == output.resolve():
         raise WorkerError("invalid")
     from comic_page import ComicPage
 
     options = {"refine": refined_blocks} if detailed else {}
-    save_geometry(source, output, ComicPage(source, detect_only=True, **options), detailed)
+    page = ComicPage(source, detect_only=True, **options)
+    boxes, _ = page_order(page, layout or {})
+    save_geometry(source, output, page, boxes, detailed)
 
 
-def process(source, output, detailed=False):
+def process(source, output, detailed=False, layout=None):
     secret = os.environ.get("DEEPL_AUTH_KEY_FILE")
     key = (Path(secret).read_text(encoding="utf-8-sig") if secret
            else os.environ.get("DEEPL_AUTH_KEY", "")).strip()
@@ -256,15 +318,24 @@ def process(source, output, detailed=False):
 
     cache = Path(os.environ.get("PANEL_CT_CACHE", output.parent / ".texts"))
     page = ComicPage(source, refine=refined_blocks) if detailed else ComicPage(source)
+    boxes, order = page_order(page, layout or {})
     try:
-        boxes = save_geometry(source, output.with_suffix(".geometry.json"), page, detailed)
+        save_geometry(source, output.with_suffix(".geometry.json"), page, boxes, detailed)
     except (OSError, ValueError, TypeError, OverflowError):
         if detailed:
             raise
         boxes = []
-    texts = [correct_ocr(block.text) for block in page.blocks]
+    texts = [correct_ocr(page.blocks[i].text) for i in order]
     context = "\n".join(texts)[:8192] if detailed else None
-    image = page.render(translate(texts, key, cache, context)) if texts else source.read_bytes()
+    if texts:
+        translated = translate(texts, key, cache, context)
+        # Отрисовка работает с исходными индексами, в том числе для одинаковых строк.
+        original = [None] * len(page.blocks)
+        for i, value in zip(order, translated, strict=True):
+            original[i] = value
+        image = page.render(original)
+    else:
+        image = source.read_bytes()
     if detailed and (not texts or not page.rendered_count):
         raise WorkerError("no_text")
     # Publish the JPEG last: the queue treats its presence as a completed job.
@@ -286,7 +357,8 @@ def main():
         return 2
     try:
         action = detect if mode in ("--dialogues", "--refine-dialogues") else process
-        action(Path(sys.argv[-2]), Path(sys.argv[-1]), mode in ("--refine", "--refine-dialogues"))
+        layout = json.load(sys.stdin.buffer) if os.environ.get("PANEL_READING_LAYOUT") == "stdin" else None
+        action(Path(sys.argv[-2]), Path(sys.argv[-1]), mode in ("--refine", "--refine-dialogues"), layout)
     except WorkerError as exc:
         print(exc.reason, file=sys.stderr)
         return 1

@@ -479,3 +479,57 @@ test('a fully readable pair or isolated readable caption adds no close-up',() =>
     assert.ok(views[0].x+views[0].w < .87);
   }
 });
+
+test('a slight overlap of text rectangles does not turn two rows into a speech', () => {
+  const panels = [{ x: 0, y: 0, w: 1, h: 1 }];
+  for (const right of [499, 501, 420, 680]) {
+    for (const [scale, dx, dy] of [[1, 0, 0], [0.7, 45, 80], [1.1, 25, 30]]) {
+      for (const letterHeight of [undefined, 0.012]) {
+        const dialogues = [
+          ['A', 100, 100, 150, 100],
+          ['B', 100, 195, 150, 100],
+          ['C', right, 110, 150, 80],
+        ].map(([id, x, y, w, h]) => {
+          const bubble = {
+            x: (x * scale + dx) / 1000, y: (y * scale + dy) / 1000,
+            w: w * scale / 1000, h: h * scale / 1000,
+          };
+          return { id, ...bubble, bubble, detected: true, letterHeight };
+        });
+        const stops = (boxes) => readingSteps({
+          panels, dialogues: boxes, pageWidth: 1000, pageHeight: 1000, width: 390, height: 844,
+        }).filter(step => step.speech).map(step => step.text.id);
+        assert.deepEqual(stops(dialogues), ['A', 'C', 'B']);
+        assert.deepEqual(stops([...dialogues].reverse()), ['A', 'C', 'B']);
+        assert.deepEqual(stops(dialogues.slice(0, 2)), ['A', 'B']);
+      }
+    }
+  }
+});
+
+test('frame order precedes row order and survives a change of viewport', () => {
+  const panels = [{x: 0, y: 0, w: 0.5, h: 1}, {x: 0.5, y: 0, w: 0.5, h: 1}];
+  const dialogues = [
+    speechBox('right', 0.6, 0.1, 0.2, 0.08, 0.004),
+    speechBox('low', 0.1, 0.75, 0.2, 0.08, 0.004),
+    speechBox('second', 0.3, 0.3, 0.1, 0.08, 0.004),
+    speechBox('first', 0.1, 0.31, 0.1, 0.08, 0.004),
+  ];
+  for (const [width, height] of [[390, 844], [844, 390], [1280, 800]]) {
+    const steps = readingSteps({...viewport, panels, dialogues, width, height});
+    assert.deepEqual(steps.filter(s => s.speech).map(s => [s.index, s.text.id]), [
+      [0, 'first'], [0, 'second'], [0, 'low'], [1, 'right'],
+    ]);
+  }
+});
+
+test('an editorial caption between touching balloons prevents a combined close-up', () => {
+  const panels = [{x: 0, y: 0.1, w: 1, h: 0.8}];
+  const dialogues = [
+    speechBox('first', 0.1, 0.3, 0.2, 0.08, 0.012),
+    {id: 'caption', x: 0.4, y: 0.02, w: 0.15, h: 0.04, detected: true},
+    speechBox('last', 0.1, 0.375, 0.2, 0.08, 0.012),
+  ].map((box, readingIndex) => ({...box, readingIndex}));
+  const steps = readingSteps({...viewport, panels, dialogues: dialogues.reverse(), editorial: true});
+  assert.deepEqual(steps.filter(s => s.speech).map(s => s.text.id), ['first', 'caption', 'last']);
+});

@@ -22,6 +22,20 @@ test('Panel release mounts Jev code read-only and keeps both keys out of the bun
   assert.match(source('rpi.toml'),/files = \["\.secrets\/deepl\.key"\]\s+file_mode = "0640"\s+groups = \["panel-jev"\]/);
 });
 
+test('translation image and release include the shared reading order and its adapter', () => {
+  const stage = source('tools/publish-panel-rpi.ps1').split('Push-Location')[0];
+  const docker = source('translation/Dockerfile');
+  const allowed = source('translation/.dockerignore').split(/\r?\n/);
+  for (const file of ['order.cjs', 'reading-order.js']) {
+    assert.ok(source('translation/' + file).length);
+    assert.ok(stage.includes("'translation/" + file + "'"));
+    assert.ok(allowed.includes('!' + file));
+    assert.ok(docker.split(/\r?\n/).some((line) =>
+      line.startsWith('COPY ') && line.endsWith(' /app/translation/') && line.split(' ').includes(file)
+    ));
+  }
+});
+
 test('legacy Compose mounts the same preparation and translation modules as staging', () => {
   const compose = source('deploy/compose.yaml');
   const api = source('tools/deploy_sync.py').match(/API_FILES = \(([^)]+)\)/)[1];

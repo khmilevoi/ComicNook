@@ -3,7 +3,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {runInNewContext} = require('node:vm');
 const {validatePanels} = require('../src/offline.js').create({supported:false});
-const reader = ['reviewed-layout','editorial','jev','bubbles','zoom','reader'].map(scriptSource).join('\n');
+const zoomModules = ['../translation/reading-order','zoom'];
+const reader = ['reviewed-layout','editorial','jev','bubbles',...zoomModules,'reader'].map(scriptSource).join('\n');
 
 async function openReader(detect, mode = 'panels', movement, dialogues, dialogueMotion, service, arc, options = {}) {
   const elements = {};
@@ -245,7 +246,7 @@ test('a local chapter fits the first original without a duplicate thumbnail in w
 
 // Синтетические ответы /layout. Не зависят от состава локальной библиотеки.
 const {editorialLayout,readingSteps,panelAt} = runInNewContext(
-  ['reviewed-layout','editorial','zoom'].map(scriptSource).join('\n')+
+  ['reviewed-layout','editorial',...zoomModules].map(scriptSource).join('\n')+
   '\n;({editorialLayout,readingSteps,panelAt})'
 );
 function sample(id,count,make) {
@@ -270,6 +271,22 @@ function grid(count,columns=2) {
 function speech([x,y],offset=0) {
   return [x+200,y+100+offset,x+700,y+270+offset];
 }
+
+test('ручной порядок и редакционный перевод применяются независимо', () => {
+  const { book, layout } = sample('sequence', 2, n => [
+    [[0, 0, 10000, 10000]],
+    [[7000, 1000, 8400, 1700], [1000, 1100, 2600, 1800]],
+    { ordered: n === 1, editorial: n === 2, cover: false },
+  ]);
+  const order = page => {
+    const steps = readingSteps({
+      ...layout(book, page), width: 390, height: 844, pageWidth: 1000, pageHeight: 1000,
+    });
+    return Array.from(steps.filter(step => step.speech), step => step.text.x);
+  };
+  assert.deepEqual(order(1), [0.7, 0.1]);
+  assert.deepEqual(order(2), [0.1, 0.7]);
+});
 
 let bubbles=0;
 const album=sample('album',127,n=>{

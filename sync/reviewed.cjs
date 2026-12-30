@@ -187,7 +187,8 @@ module.exports = function reviewed(root,cache,geometry) {
 
   async function pageLayout(id,n) {
     const row = await check(id,edition(id),n,false,true);
-    if (row) return {sha256:row.source,panels:row.frames.map(panel),dialogues:row.dialogues};
+    if (row) return {sha256:row.source,panels:row.frames.map(panel),dialogues:row.dialogues,
+      ordered:row.options.ordered!==false};
   }
   return {list,layouts,pageLayout,page:(id,n,image=false)=>check(id,edition(id),n,image)};
 };

@@ -45,7 +45,7 @@ module.exports = function analysis(db,catalog,readCatalog,jev,translation) {
   const pending = new Map();
   let closed = false;
 
-  async function run(request,id,page,expected) {
+  async function run(request,id,page,expected,readerPanels) {
     const bytes = await source(dirname(catalog),id,page);
     if (closed) return;
     const sha256 = createHash('sha256').update(bytes).digest('hex');
@@ -62,16 +62,19 @@ module.exports = function analysis(db,catalog,readCatalog,jev,translation) {
       return finish.run('reviewed',Date.now(),request);
     }
     const input = {id,page,sha256};
-    async function stage(work,save) {
+    async function stage(work,save,params=input) {
       let result;
-      try { result = await work(input); }
+      try { result = await work(params); }
       catch { result = {error:'failed'}; }
       if (!closed) save.run(JSON.stringify(result),request);
       return result;
     }
-    const [layout,text] = await Promise.all([
-      stage(jev.detailed,setLayout),stage(translation.refine,setTranslation)
-    ]);
+    const layout = await stage(jev.detailed,setLayout);
+    if (closed) return;
+    // Уточнённые кадры нужны до составления контекста перевода. Снимок
+    // читалки годится как запасной вариант только для того же оригинала.
+    const text = await stage(translation.refine,setTranslation,{...input,panels:layout.panels,
+      readerPanels:expected ? readerPanels : undefined});
     if (closed) return;
     const status = layout.panels && text.after?.revision && text.after.dialogues ? 'ready' :
       layout.panels || text.after?.dialogues || text.after?.revision ? 'partial' : 'failed';
@@ -93,7 +96,7 @@ module.exports = function analysis(db,catalog,readCatalog,jev,translation) {
     const request = randomUUID();
     insert.run(request,id,page,Date.now(),JSON.stringify(before));
     pending.set(key,{request,sha256});
-    run(request,id,page,sha256).catch(()=>{
+    run(request,id,page,sha256,before.panels).catch(()=>{
       if (!closed) finish.run('failed',Date.now(),request);
     }).finally(()=>pending.delete(key)).catch(()=>console.error('Panel analysis storage unavailable'));
     reply(res,202,{request});

@@ -17,6 +17,7 @@ $files = @(
   'public/index.html', 'public/sw.js', 'public/manifest.webmanifest',
   'public/icon-192.png', 'public/icon-512.png', 'public/icon-maskable.png',
   'translation/Dockerfile', 'translation/.dockerignore', 'translation/requirements.txt',
+  'translation/reading-order.js', 'translation/order.cjs',
   'translation/worker.py', 'translation/comic_page.py', 'translation/CREDITS.md'
 )
 

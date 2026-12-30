@@ -2,3 +2,5 @@
 !requirements.txt
 !worker.py
 !comic_page.py
+!reading-order.js
+!order.cjs

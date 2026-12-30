@@ -58,7 +58,8 @@ function server(path,catalogPath = process.env.CATALOG,translationOptions,jevOpt
   let translation, jev, analysis;
   try {
     translation = translations(catalogPath,()=>readCatalog(catalogPath),
-      {preparePanels:(body,signal)=>jev?.background?.(body,signal),...translationOptions});
+      {preparePanels:(body,signal)=>jev?.background?.(body,signal),
+        ...translationOptions,cachedPanels:hash=>jev?.cachedPanels(hash)});
   } catch {
     // A missing volume or a queue owned by another instance must not take
     // the reader's progress API offline.

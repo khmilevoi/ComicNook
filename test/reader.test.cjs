@@ -1,4 +1,5 @@
 const {scriptSource} = require('../tools/script-source.cjs');
+const {readerView} = require('./reader-view.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {runInNewContext} = require('node:vm');
@@ -19,11 +20,15 @@ async function openReader(detect, mode = 'panels', movement, dialogues, dialogue
         add:c => classes.add(c), remove:c => classes.delete(c), contains:c => classes.has(c),
         toggle:(c,on) => on ? classes.add(c) : classes.delete(c)
       },
-      focus(){}, addEventListener(name,fn){ this[name] = fn; },
-      replaceWith(next){ elements['#pageImage'] = next; }
+      focus(){}, addEventListener(name,fn){ this[name] = fn; }
     };
   }
-  const $ = id => elements[id] ||= element();
+  const images = [];
+  const findImage = selector => images.find(image => selector === '#' + image.id ||
+    selector === '.' + image.className) ?? null;
+  const $ = id => id === '#pageImage' ? findImage(id) : elements[id] ||= element();
+  $('#paper').querySelector = findImage;
+  $('#paper').prepend = image => images.unshift(image);
   const pending = new Map(), timers = new Map(), preference = {matches:false};
   let id = 0, now = 1;
   const window = {...element(),PanelAnalysis:service,PanelDetector:{detect},matchMedia:()=>preference,
@@ -79,7 +84,8 @@ async function openReader(detect, mode = 'panels', movement, dialogues, dialogue
       $('#dialogueMotion').onchange = props.onDialogueMotionChange;
     },
     AbortController,AbortSignal,TextDecoder,URL,setTimeout:window.setTimeout,clearTimeout:window.clearTimeout,
-    icon:id => ({id}),
+    mountReader: readerView($),
+    closeOnBackdrop() {},
     $,window,localStorage,location,history,navigator:{onLine:!options.offline,connection:{saveData:true}},
     document:{body:element(),querySelector:()=>null,createElement:()=>({
       ...element(),remove(){this.removed=true;},
@@ -87,9 +93,11 @@ async function openReader(detect, mode = 'panels', movement, dialogues, dialogue
     })},
     Image:class {
       constructor(){Object.assign(this,element(),{naturalWidth:1000,naturalHeight:1500});}
-      async decode(){}
-      after(copy){this.translation=copy;}
-      remove(){this.removed=true;}
+      async decode(){return options.decode?.(this);}
+      replaceWith(next){images.splice(images.indexOf(this),1,next);}
+      after(copy){images.splice(images.indexOf(this)+1,0,copy);}
+      get translation(){return images[images.indexOf(this)+1];}
+      remove(){images.splice(images.indexOf(this),1);}
     },
     localBooks,chaptersByBook,issueOnlyIds:new Set(options.singles),
     bestCopy:id=>copies.get(id),shelfRecord:issue=>({...issue}),
@@ -424,6 +432,49 @@ test('редакционная страница обходится без Jev, O
   });
   await flush();
   assert.equal(cached.$('#pageImage').translation.src,'/cached.jpg');
+});
+
+test('замена видимого перевода дожидается декодирования и не возвращает устаревший слой',async () => {
+  const copies = [];
+  const {$,window} = await openReader(null,'page',undefined,undefined,undefined,null,null,{
+    book:{id:'book',title:'Том',page:1,pages:2},
+    translator:{watch(){},async check(){return 'ready';},async image(){return {blob:new Blob(['ru'])};}},
+    store:{translated:()=>false},
+    decode(image){
+      const {promise,resolve} = Promise.withResolvers();
+      copies.push({image,resolve});
+      return promise;
+    }
+  });
+  await flush();
+  const original = $('#pageImage');
+  const translation = () => $('#paper').querySelector('.translatedPage');
+  assert.equal(translation(),null);
+  copies[0].resolve();
+  await flush();
+  assert.equal(translation(),copies[0].image);
+  assert.equal(translation().hidden,true);
+  $('#translatePage').onclick();
+  const repair = text => window['panel:translation-saved']({
+    detail:{id:'book',page:1,repair:new Blob([text])}
+  });
+  repair('first');
+  repair('second');
+  assert.equal(translation(),copies[0].image);
+  assert.equal(translation().hidden,false);
+  copies[2].resolve();
+  await flush();
+  assert.equal(translation(),copies[2].image);
+  assert.equal(translation().alt,'Том · Страница 1 · Перевод');
+  assert.equal(translation().hidden,false);
+  assert.equal(original.style.visibility,'hidden');
+  copies[1].resolve();
+  await flush();
+  assert.equal(translation(),copies[2].image);
+  assert.equal($('#pageImage'),original);
+  $('#nextPage').onclick();
+  assert.equal(translation(),null);
+  assert.notEqual($('#pageImage'),original);
 });
 
 const manualEdition = {version:1,id:'sample',count:3,pages:{

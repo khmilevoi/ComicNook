@@ -1,6 +1,7 @@
 import { profile, volumeGroups } from './profile.js';
 import { wholeBookIds, issueOnlyIds, connectBookArcs } from './book-arcs.js';
-import { $, icon, make } from './dom.js';
+import { $ } from './dom.js';
+import { renderContents } from './contents.tsx';
 import { defaults, group, localBooks, validID } from './app.js';
 import { openShelfIssue } from './shelf.js';
 
@@ -199,8 +200,9 @@ function chapterURL({book,page,last}, resume = true) {
   return '#read/' + book.id + '/' + n;
 }
 // Switching issues in the open reader must not leave the old page in Back history.
-function openChapter(link,dialog,opening = false) {
-  link.onclick = event => {
+function openChapter(dialog,opening = false) {
+  return event => {
+    const link = event.currentTarget;
     dialog.close();
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     if (opening) {
@@ -214,185 +216,116 @@ function openChapter(link,dialog,opening = false) {
       window.dispatchEvent(new Event('panel:reopen'));
     }
   };
-  return link;
-}
-
-function sourceLink(label,href,dialog) {
-  const link = make('a','action localChoice');
-  link.append(icon('pages'),label);
-  link.href = href;
-  return openChapter(link,dialog);
-}
-
-function alternateMenu() {
-  const box = make('details','altEditions');
-  const summary = make('summary');
-  summary.append(icon('lines'),'Другие издания');
-  box.append(summary);
-  return box;
 }
 
 function volumeLink(book,dialog,issueId) {
-  const button = make('button','action inVolume');
-  const text = make('span','','Оглавление');
   const hint = volumeFor.get(book.id)?.copies.length > 1 ? ' · '+mediaType(book.id) : '';
-  text.append(make('small','',book.title+hint));
-  button.append(icon('lines'),text,icon('next'));
-  button.onclick = () => {
-    dialog.close();
-    showContents(book,issueId);
+  return {
+    title:book.title+hint,
+    onOpen() {
+      dialog.close();
+      showContents(book,issueId);
+    }
   };
-  return button;
 }
 
 function editionActions(book,dialog) {
-  const area = $('.choiceLinks');
-  area.replaceChildren();
+  const onRead = openChapter(dialog);
   if (book.local) {
-    area.append(sourceLink(book.opened ? 'Продолжить со стр. '+book.page : 'Читать с начала',
-      '#read/'+book.id,dialog));
-    window.PanelDownloads?.action(area,dialog,book);
-    if (volumeFor.has(book.id)) area.append(volumeLink(book,dialog));
-    return;
+    return {
+      main:{
+        label:book.opened ? 'Продолжить со стр. '+book.page : 'Читать с начала',
+        href:'#read/'+book.id,
+        volume:volumeFor.has(book.id) ? volumeLink(book,dialog) : undefined
+      },
+      download:window.PanelDownloads?.downloadAction(dialog,book),
+      others:[],
+      onRead
+    };
   }
   const main = bestCopy(book.id);
   if (!main) return;
   const href = chapterURL(main);
-  const resume = href !== chapterURL(main,false);
-  area.append(sourceLink(resume ? 'Продолжить выпуск' : 'Читать выпуск',href,dialog));
-  window.PanelDownloads?.action(area,dialog,book,main);
-  if (volumeFor.has(main.book.id)) area.append(volumeLink(main.book,dialog,book.id));
-  const others = pagesForIssue.get(String(book.id)).filter(copy => copy !== main);
-  if (others.length) {
-    const menu = alternateMenu();
-    for (const copy of others) {
-      const label = mediaType(copy.book.id)+' · стр. '+copy.page;
-      menu.append(sourceLink(label,chapterURL(copy,false),dialog),volumeLink(copy.book,dialog,book.id));
-    }
-    area.append(menu);
-  }
-  if (!book.localIssue && validID(String(book.id))) {
-    const web = make('a','action');
-    web.append(icon('next'),'Открыть в Marvel');
-    web.href = marvelURL(book.id);
-    web.onclick = () => dialog.close();
-    area.append(web);
-  }
+  return {
+    main:{
+      label:href !== chapterURL(main,false) ? 'Продолжить выпуск' : 'Читать выпуск',
+      href,
+      volume:volumeFor.has(main.book.id) ? volumeLink(main.book,dialog,book.id) : undefined
+    },
+    download:window.PanelDownloads?.downloadAction(dialog,book,main),
+    others:pagesForIssue.get(String(book.id)).filter(copy => copy !== main).map(copy => ({
+      label:mediaType(copy.book.id)+' · стр. '+copy.page,
+      href:chapterURL(copy,false),
+      volume:volumeLink(copy.book,dialog,book.id)
+    })),
+    web:!book.localIssue && validID(String(book.id)) ? marvelURL(book.id) : undefined,
+    onRead
+  };
 }
 
-function volumePicker(book) {
-  const select = $('#volumePicker');
-  const ids = volumeGroups.find(group => group.includes(book.id)) || [];
-  const siblings = ids.map(id => localBooks.find(b => b.id === id && chaptersByBook.has(b.id))).filter(Boolean);
-  select.hidden = siblings.length < 2;
-  select.replaceChildren(...siblings.map(b => {
-    const number = ids.indexOf(b.id) + 1;
-    return new Option('Том '+number+' из '+siblings.length,b.id,false,b === book);
-  }));
-  select.onchange = () => showContents(siblings.find(b => b.id === select.value));
-}
 function showContents(book,focusIssueId) {
   const volume = volumeFor.get(book.id);
   const entries = chaptersByBook.get(book.id);
   if (!entries?.length || !volume) return;
   const dialog = $('#contents');
-  const copies = $('#copies');
-  copies.replaceChildren();
-  volumePicker(book);
-  $('#volumeTitle').textContent = book.title;
-  $('.volumeInfo img').src = book.cover;
+  const ids = volumeGroups.find(group => group.includes(book.id)) || [];
+  const siblings = ids.map(id => localBooks.find(b => b.id === id && chaptersByBook.has(b.id))).filter(Boolean);
   const kind = volume.copies.length > 1 ? mediaType(book.id)+' · ' : '';
-  $('#volumeMeta').textContent = kind+book.pages+' стр.'+(book.opened
-    ? ' · '+Math.floor(100*book.page/book.pages)+'%' : '');
-  if (volume.copies.length > 1) {
-    const menu = alternateMenu();
-    for (const other of volume.copies.filter(c => c !== book)) {
-      const btn = make('button','action',mediaType(other.id)+' · '+other.pages+' стр.');
-      btn.onclick = () => {
+  const downloads = window.PanelDownloads;
+  renderContents(dialog, {
+    id:book.id,
+    title:book.title,
+    cover:book.cover,
+    meta:kind+book.pages+' стр.'+(book.opened ? ' · '+Math.floor(100*book.page/book.pages)+'%' : ''),
+    volumes:siblings.map(b => ({id:b.id,label:'Том '+(ids.indexOf(b.id)+1)+' из '+siblings.length})),
+    onVolume:id => showContents(siblings.find(b => b.id === id)),
+    copies:volume.copies.filter(other => other !== book).map(other => ({
+      label:mediaType(other.id)+' · '+other.pages+' стр.',
+      onChoose() {
         chooseCopy(other);
         showContents(other,focusIssueId);
+      }
+    })),
+    start:{
+      label:book.opened ? 'Продолжить со стр. '+book.page : 'Читать с начала',
+      href:'#read/'+book.id,
+      onRead:openChapter(dialog)
+    },
+    download:downloads?.downloadAction(dialog,book),
+    chapters:entries.map(({issue,source}) => {
+      const current = !!book.opened && book.page >= source.page && book.page <= source.last;
+      // Открываем выбранное издание. Без сети возможна замена на сохранённое.
+      const alt = downloads?.offline && bestCopy(issue.id);
+      const usable = alt && downloads.saved(alt.book.id,alt.page,alt.last) &&
+        !downloads.saved(book.id,source.page,source.last);
+      return {
+        title:issue.title,
+        category:issue.localIssue && !issue.title.includes('#') ? 'Другие' : issue.series,
+        current,
+        focused:issue.id === focusIssueId,
+        href:chapterURL(usable ? alt : source,false),
+        detail:usable ? 'Скачано · '+mediaType(alt.book.id)
+          : (current ? 'Сейчас · ' : '')+'стр. '+source.page+'–'+source.last,
+        download:downloads?.downloadAction(dialog,issue,source),
+        onOptions() {
+          dialog.close();
+          openShelfIssue(issue);
+        }
       };
-      menu.append(btn);
-    }
-    copies.append(menu);
-  }
-  const open = $('.volumeStart');
-  open.href = '#read/'+book.id;
-  openChapter(open,dialog);
-  open.replaceChildren(icon('pages'),book.opened ? 'Продолжить со стр. '+book.page : 'Читать с начала');
-  const tools = $('.volumeTools');
-  tools.querySelector('.getCopy')?.remove();
-  window.PanelDownloads?.action(tools,dialog,book,null,true);
-
-  const filters = $('#chapterFilters');
-  const chapters = $('#chapters');
-  filters.replaceChildren();
-  chapters.replaceChildren();
-  const category = issue => issue.localIssue && !issue.title.includes('#') ? 'Другие' : issue.series;
-  const names = new Set(entries.map(({issue}) => category(issue)));
-  const rows = [];
-  let focus;
-  for (const [index,{issue,source}] of entries.entries()) {
-    const current = book.opened && book.page >= source.page && book.page <= source.last;
-    const row = make('div','chapter');
-    if (current) row.setAttribute('aria-current','page');
-    if (issue.id === focusIssueId) {
-      focus = row;
-      row.classList.add('focusIssue');
-    }
-    const link = make('a');
-    const name = make('span','',issue.title);
-    const range = 'стр. '+source.page+'–'+source.last;
-    name.append(make('small','',current ? 'Сейчас · '+range : range));
-    link.append(make('span','seq',String(index+1).padStart(2,'0')),name);
-    // Always open this edition from its own contents, except for an offline
-    // reader who saved the same issue in a different collection.
-    const alt = window.PanelDownloads?.offline && bestCopy(issue.id);
-    const usable = alt && window.PanelDownloads.saved(alt.book.id,alt.page,alt.last) &&
-      !window.PanelDownloads.saved(book.id,source.page,source.last);
-    link.href = chapterURL(usable ? alt : source,false);
-    if (usable) name.lastChild.textContent = 'Скачано · '+mediaType(alt.book.id);
-    openChapter(link,dialog,true);
-    row.append(link);
-    window.PanelDownloads?.action(row,dialog,issue,source,true);
-    const options = make('button','chapterOptions');
-    options.setAttribute('aria-label','Действия · '+issue.title);
-    options.setAttribute('aria-haspopup','dialog');
-    options.append(icon('dots'));
-    options.onclick = () => { dialog.close(); openShelfIssue(issue); };
-    row.append(options);
-    rows.push(row);
-    chapters.append(row);
-  }
-  const counter = $('#chapterCount');
-  counter.textContent = entries.length+' '+chapterWord(entries.length);
-  if (names.size > 1) {
-    const categories = [...names].filter(name => name !== 'Другие');
-    if (names.has('Другие')) categories.push('Другие');
-    for (const series of ['',...categories]) {
-      const btn = make('button','',series || 'Все');
-      btn.setAttribute('aria-pressed',!series);
-      btn.onclick = () => {
-        for (const child of filters.children) child.setAttribute('aria-pressed',child === btn);
-        rows.forEach((row,i) => { row.hidden = !!series && category(entries[i].issue) !== series; });
-        const count = rows.filter(row => !row.hidden).length;
-        counter.textContent = count+' '+chapterWord(count);
-        btn.scrollIntoView({block:'nearest',inline:'nearest'});
-      };
-      filters.append(btn);
-    }
-  }
+    }),
+    onChapter:openChapter(dialog,true),
+    onClose:() => dialog.close()
+  });
   if (!dialog.open) dialog.showModal();
-  dialog.scrollTop = filters.scrollLeft = 0;
+  dialog.scrollTop = 0;
+  // В одном томе несколько глав могут ссылаться на один выпуск.
+  const matches = dialog.querySelectorAll('.focusIssue');
+  const focus = matches[matches.length - 1];
   if (focus && focus.getBoundingClientRect().bottom > dialog.getBoundingClientRect().bottom - 12) {
     // Keep the selected issue between its neighbours without scrolling the shelf behind the dialog.
     const header = dialog.querySelector('.row').offsetHeight;
     dialog.scrollTop = focus.offsetTop - header - (dialog.clientHeight-header-focus.offsetHeight)/2;
   }
-}
-function chapterWord(n) {
-  return n%10 === 1 && n%100 !== 11 ? 'глава' :
-    n%10 >= 2 && n%10 <= 4 && (n%100 < 12 || n%100 > 14) ? 'главы' : 'глав';
 }
 
 export { bestCopy, chapterURL, chaptersByBook, chooseCopy, connectEditions, editionActions, editionSlots, issuesInBook, libraryIssues, marvelURL, mediaType, mostRecent, pagesForIssue, preferredBook, shelfVolumes, showContents, volumeFor, wholeBookForIssue };

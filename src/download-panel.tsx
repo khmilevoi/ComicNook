@@ -1,4 +1,6 @@
-import { render } from 'preact';
+import { Fragment, render } from 'preact';
+import { useMemo } from 'preact/hooks';
+import { CloseButton } from './book-controls';
 import { bytes } from './download-presentation';
 
 interface Row {
@@ -28,6 +30,7 @@ interface Group {
 }
 
 interface Actions {
+  close: () => void;
   read: (event: Event & { currentTarget: HTMLAnchorElement }) => void;
   toggle: (id: string) => void;
   toggleTranslation: (id: string) => void;
@@ -36,6 +39,7 @@ interface Actions {
 }
 
 interface PanelProps {
+  revision: number;
   groups: Group[];
   actions: Actions;
   ready: boolean;
@@ -60,9 +64,6 @@ function RowContent({ row, actions }: { row: Row; actions: Actions }) {
         hidden={row.hidden}
         max={row.max}
         value={row.value ?? undefined}
-        ref={(meter) => {
-          if (row.value === null) meter?.removeAttribute('value');
-        }}
       />
       <nav>
         {row.href ? (
@@ -149,45 +150,63 @@ function DownloadGroup({
   );
 }
 
-// smart.js сохраняет ссылки на эти элементы и управляет ими самостоятельно.
-const smart = (
-  <>
-    <div class="smart">
-      Загрузки арок
-      <button id="smartPause" type="button" hidden>
-        Приостановить
-      </button>
-      <button id="smartResume" type="button" hidden>
-        Возобновить
-      </button>
-    </div>
-    <p class="smartInfo">
-      Выбери режим в каждой арке. «По пять» заменяет прочитанные выпуски следующими. «Целиком»
-      сохраняет все доступные выпуски. Для загрузки оставь Panel открытым.
-    </p>
-    <small id="smartStatus" role="status" />
-  </>
-);
+interface SmartControls {
+  enabled: boolean;
+  paused: boolean;
+  status: string;
+  pause: () => void;
+  resume: () => void;
+}
 
-function DownloadPanel(props: PanelProps) {
+function ArcDownloads({ smart }: { smart?: SmartControls }) {
+  return (
+    <>
+      <div class="smart">
+        Загрузки арок
+        <button
+          id="smartPause"
+          type="button"
+          hidden={!smart?.enabled || smart.paused}
+          onClick={smart?.pause}
+        >
+          Приостановить
+        </button>
+        <button
+          id="smartResume"
+          type="button"
+          hidden={!smart?.enabled || !smart.paused}
+          onClick={smart?.resume}
+        >
+          Возобновить
+        </button>
+      </div>
+      <p class="smartInfo">
+        Выбери режим в каждой арке. «По пять» заменяет прочитанные выпуски следующими. «Целиком»
+        сохраняет все доступные выпуски. Для загрузки оставь Panel открытым.
+      </p>
+      <small id="smartStatus" role="status">
+        {smart?.status}
+      </small>
+    </>
+  );
+}
+
+function DownloadDetails(props: PanelProps) {
   const { groups, actions, ready, notice, secureLink, error } = props;
   return (
     <>
-      {smart}
       <div id="downloadMeter" hidden={!ready}>
         <div id="downloadSpace">
           {/* При смене высоты диалога Chromium может сохранить прежнее округление
               координат текста. Обновляем обе подписи вместе, как в исходной панели. */}
-          <strong
-            ref={(node) => {
-              if (node && ready) node.textContent = 'Занято ' + bytes(props.used);
-            }}
-          />
-          <span
-            ref={(node) => {
-              if (node && ready) node.textContent = 'Доступно ' + bytes(props.available);
-            }}
-          />
+          <strong>
+            <Fragment key={props.revision}>{ready && 'Занято ' + bytes(props.used)}</Fragment>
+          </strong>
+          <span>
+            <Fragment key={props.revision}>
+              {ready && 'Доступно ' + bytes(props.available)}
+            </Fragment>
+          </span>
         </div>
         <progress aria-label="Место для загрузок" max={props.limit} value={props.used} />
       </div>
@@ -233,6 +252,28 @@ function DownloadPanel(props: PanelProps) {
   );
 }
 
-export function renderDownloadPanel(body: HTMLElement, props: PanelProps) {
-  render(<DownloadPanel {...props} />, body);
+function DownloadPanel({ panel, smart }: { panel: PanelProps; smart?: SmartControls }) {
+  // Очередь арок сообщает о ходе работы и при закрытом диалоге.
+  // При смене одного статуса сохраняем прежний список и раскрытые разделы.
+  const details = useMemo(() => <DownloadDetails {...panel} />, [panel]);
+  return (
+    <>
+      <div class="row">
+        <h2 id="downloadTitle">Загрузки</h2>
+        <CloseButton onClose={panel.actions.close} />
+      </div>
+      <div class="downloadBody">
+        <ArcDownloads smart={smart} />
+        {details}
+      </div>
+    </>
+  );
+}
+
+export function renderDownloadPanel(
+  dialog: HTMLDialogElement,
+  panel: PanelProps,
+  smart?: SmartControls,
+) {
+  render(<DownloadPanel panel={panel} smart={smart} />, dialog);
 }

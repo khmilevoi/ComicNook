@@ -2,9 +2,9 @@ import { renderReuseDialog } from './reuse-dialog.tsx';
 import { layoutQueue } from './jev.js';
 import { renderDownloadPanel } from './download-panel.tsx';
 import { issueOnlyIds } from './book-arcs.js';
-import { $, $$, icon, make, setDownloaded } from './dom.js';
+import { $, $$ } from './dom.js';
 import { backgroundProgress, bytes, launchLabel, panelNotice, statusLine } from './download-presentation.ts';
-import { localBooks, localTab, render, series } from './app.js';
+import { localBooks, localTab, render, series, showDownloads, syncState } from './app.js';
 import { bestCopy, chapterURL, chaptersByBook, issuesInBook, mediaType, pagesForIssue, preferredBook, volumeFor } from './editions.js';
 
 // A download is a physical range. The same issue can have several such ranges;
@@ -71,9 +71,7 @@ function downloadGroups(items) {
   const transfers = window.PanelTransfers;
   if (!store || !/^https?:$/.test(location.protocol)) return;
   const dialog = $('#downloads');
-  const launch = $('#openDownloads');
-  const notice = $('#networkNote');
-  const body = $('#downloads .downloadBody');
+  let panel, smartControls, revision = 0;
   const secureAddress = '__PANEL_HTTPS_URL__';
   const installed = matchMedia('(display-mode: standalone)');
   let panelError = '';
@@ -95,12 +93,8 @@ function downloadGroups(items) {
   function pending(bookId,first,last) {
     return state.items.find(i => containsPages(i,bookId,first,last));
   }
-  function markShelf() {
+  function refreshPanel() {
     if (dialog.open) updatePanel();
-    for (const card of $$('#shelf article[data-source]')) {
-      const {source,first,last} = card.dataset;
-      setDownloaded(card,!!saved(source,+first,+last));
-    }
   }
 
   const installHelp = /iPad|iPhone|iPod/.test(navigator.userAgent)
@@ -140,8 +134,6 @@ function downloadGroups(items) {
     updatePanel();
     if (!dialog.open) dialog.showModal();
   }
-  launch.hidden = false;
-  launch.onclick = notice.onclick = open;
 
   // Only the client knows which pages are still on this device. A title in the
   // reading guide alone does not mean that any page is safe to reuse.
@@ -189,7 +181,7 @@ function downloadGroups(items) {
       if (!state.items.some(i => i.id === item.id && (i.error || i.status === 'waiting'))) failure(error.message);
     }
   }
-  function action(area,owner,book,source,compact = false) {
+  function downloadAction(owner,book,source) {
     // When the user explicitly chose a volume, keep that source unless the
     // same issue has already been saved or started in any other edition.
     const local = source?.book || book;
@@ -199,20 +191,15 @@ function downloadGroups(items) {
     if (source) spec.issueId = String(book.id);
     const existing = items => source ? issueChoice(book.id,items) :
       items.find(i => containsPages(i,local.id,first,last));
-    const button = make('button',compact ? 'getCopy' : 'action getCopy');
-    const sync = () => {
+    const status = () => {
       const completed = source ? (pagesForIssue.get(spec.issueId) || [])
         .some(c => saved(c.book.id,c.page,c.last)) : saved(local.id,first,last);
       const item = existing(state.items);
       const text = completed ? 'Скачано' : item ? 'В загрузках' : source ? 'Скачать выпуск' : 'Скачать книгу';
-      button.classList.toggle('saved',!!completed);
-      button.replaceChildren(icon(completed ? 'done' : 'getIcon'));
-      if (!compact) button.append(text + (!item ? ' · ' + (last-first+1) + ' стр.' : ''));
-      button.setAttribute('aria-label',text + ' · ' + book.title);
-      button.title = text;
+      return {completed:!!completed,title:text,label:text+' · '+book.title,
+        text:text + (!item ? ' · ' + (last-first+1) + ' стр.' : '')};
     };
-    sync();
-    button.onclick = async () => {
+    const onClick = async () => {
       owner.close();
       open();
       if (!state.ready && !(await store.ready)) return;
@@ -231,8 +218,7 @@ function downloadGroups(items) {
       if (!navigator.onLine) return failure('Для новой загрузки нужно подключение к библиотеке.');
       if (dialog.open) await start(spec,existing);
     };
-    area.append(button);
-    refreshButtons.set(button,sync);
+    return {status,onClick,register:(button,refresh) => refreshButtons.set(button,refresh)};
   }
 
   function copyName(item) {
@@ -248,6 +234,7 @@ function downloadGroups(items) {
   const stopping = new Set(), erasing = new Set();
   const changingTranslation = new Set();
   const actions = {
+    close:() => dialog.close(),
     install,
     read(event) {
       const href = event.currentTarget.href;
@@ -362,23 +349,32 @@ function downloadGroups(items) {
     };
   }
 
+  function setSmartControls(next) {
+    if (smartControls?.enabled === next.enabled && smartControls.paused === next.paused &&
+        smartControls.status === next.status && smartControls.pause === next.pause &&
+        smartControls.resume === next.resume) return;
+    smartControls = next;
+    renderDownloadPanel(dialog,panel,smartControls);
+  }
+
   function updatePanel() {
     const secure = window.isSecureContext;
     const notice = !secure ? 'Для установки и чтения без интернета открой Panel по HTTPS.' :
       !state.ready ? state.error || (state.supported ? 'Подготовка загрузок…' : 'Браузер не поддерживает офлайн-чтение.') :
       panelNotice(state,transfers.meter,offline);
-    const expanded = new Set([...body.querySelectorAll('details[open][data-section]')].map(entry => entry.dataset.section));
-    renderDownloadPanel(body,{
-      actions, notice, error:panelError,
+    const expanded = new Set([...dialog.querySelectorAll('details[open][data-section]')].map(entry => entry.dataset.section));
+    panel = {
+      revision:++revision, actions, notice, error:panelError,
       ready:state.ready, used:state.used, available:state.available, limit:state.limit,
       secureLink:!secure && secureAddress.startsWith('https://') ? secureAddress : undefined,
       groups:downloadGroups(state.items).map(groupFor),
       showInstall:secure && !installed.matches && !installedHere,
       canInstall:!!prompt, help:installHelp
-    });
+    };
+    renderDownloadPanel(dialog,panel,smartControls);
     // При появлении сборника сохранённый выпуск переезжает в другую ветку.
     if (expanded.size) {
-      for (const entry of body.querySelectorAll('details[data-section]:not([open])')) {
+      for (const entry of dialog.querySelectorAll('details[data-section]:not([open])')) {
         if (expanded.has(entry.dataset.section)) entry.open = true;
       }
     }
@@ -391,23 +387,20 @@ function downloadGroups(items) {
 
   function connection() {
     const before = offline;
-    offline = !navigator.onLine || $('#syncNow').dataset.state === 'offline';
-    notice.hidden = !offline;
-    notice.querySelector('span').textContent = 'Нет связи с платой · Загрузки';
-    if (dialog.open) updatePanel();
+    offline = !navigator.onLine || syncState === 'offline';
+    transferProgress();
     if (before !== offline) publish();
   }
   updatePanel();
-  window.PanelDownloads = {open,markShelf,saved,pending,action,get offline(){return offline;}};
+  window.PanelDownloads = {open,refreshPanel,setSmartControls,saved,pending,downloadAction,get offline(){return offline;}};
   addEventListener('online',connection);
   addEventListener('offline',connection);
-  new MutationObserver(connection).observe($('#syncNow'),{attributes:true,attributeFilter:['data-state']});
+  addEventListener('panel:sync',connection);
   connection();
   function transferProgress() {
-    launch.classList.toggle('busy',!!state.active);
     const active = state.items.find(item => item.id === state.active);
-    launch.querySelector('span').textContent = launchLabel(active, transfers.meter);
-    if (dialog.open) updatePanel();
+    showDownloads({open, offline, busy:!!state.active, label:launchLabel(active, transfers.meter)});
+    refreshPanel();
   }
   addEventListener('panel:transfer',transferProgress);
   addEventListener('panel:layout-status',() => { if (dialog.open) updatePanel(); });
@@ -425,7 +418,6 @@ function downloadGroups(items) {
     if (key !== signature) {
       signature = key;
       publish();
-      markShelf();
       for (const button of $$('dialog[open] .getCopy')) refreshButtons.get(button)?.();
     }
   });

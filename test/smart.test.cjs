@@ -15,6 +15,10 @@ const smart = arc('a','smart','123345678',5);
 const full = arc('b','all','1269',3);
 const decide = (arcs,items,previous) => plan(arcs,read,copy,items,choice,item => item.issueId === '5',previous);
 
+function downloadPanel(offline = false) {
+  return {offline,setSmartControls(state) { this.smart = state; }};
+}
+
 async function nativeArc(mode,{reject,gate,translations}={}) {
   const data = {items:[],sizes:new Map()}, registered = [], translated = [], aborted = [], loaded = [];
   const store = create({
@@ -27,7 +31,7 @@ async function nativeArc(mode,{reject,gate,translations}={}) {
     load:async(_,n)=>{loaded.push(n);return new Blob(['original']);}
   });
   await store.ready;
-  const controls = {'#smartPause':{},'#smartResume':{},'#smartStatus':{},'#reader':{hidden:true}};
+  const controls = {'#reader':{hidden:true}};
   let task, seq = 0, arcs = [arc('first',mode,'67')];
   const env = {
     crypto:{randomUUID:()=>String(++seq)},location:{href:'https://test.local/'},
@@ -46,7 +50,7 @@ async function nativeArc(mode,{reject,gate,translations}={}) {
   };
   const context = {
     PanelOffline:store,PanelTransfers:transfers(store,null,env),
-    PanelDownloads:{offline:false},navigator:{onLine:true},Event,
+    PanelDownloads:downloadPanel(),navigator:{onLine:true},Event,
     PanelTranslations:translations?.(store) || {smart:(item,signal,selected)=>{ if (selected()) translated.push(item.issueId); }},
     $:id=>controls[id],PanelArcs:{queues:()=>arcs},smartIsRead:()=>false,bestCopy:copy,issueChoice:choice,
     localStorage:{getItem:()=>null,setItem(){}},addEventListener(){},dispatchEvent(){},
@@ -55,17 +59,20 @@ async function nativeArc(mode,{reject,gate,translations}={}) {
   runInNewContext(scriptSource('smart'),context);
   const api = context.PanelSmart;
   api.libraryReady();
-  return {api,store,registered,translated,aborted,loaded,
+  return {api,store,registered,translated,aborted,loaded,panel:context.PanelDownloads,
     run:async()=>{const fn=task;task=null;await fn?.();},
     clear:()=>{arcs=[];api.refresh();}};
 }
 
 for (const mode of ['smart','all']) {
   test(mode+' registers only the current issue, advances on worker completion and respects pause',async()=>{
-    const {api,store,registered,translated,aborted,loaded,run} = await nativeArc(mode);
+    const {api,store,registered,translated,aborted,loaded,run,panel} = await nativeArc(mode);
     await run();
     const first = store.background();
     assert.ok(first.managed);
+    assert.equal(panel.smart.enabled,true);
+    assert.equal(panel.smart.paused,false);
+    assert.match(panel.smart.status,/В фоне только этот выпуск/);
     assert.deepEqual(registered,[['https://test.local/library/book/6.jpg']]);
     api.refresh();
     await run();
@@ -214,7 +221,7 @@ test('full-arc promotion survives switching back to smart, stale deletion and ma
 
 test('a waiting arc needs a current retry token and an enabled queue, errors remain manual',async () => {
   const item = {...decide([smart],[]).next.item,status:'waiting',retry:{token:'new'}};
-  const controls = {'#smartPause':{},'#smartResume':{},'#smartStatus':{},'#reader':{hidden:true}};
+  const controls = {'#reader':{hidden:true}};
   let task;
   const starts = [];
   const context = {
@@ -224,7 +231,7 @@ test('a waiting arc needs a current retry token and an enabled queue, errors rem
       snapshot:() => ({items:[item]}),
       download:async (entry,existing,token) => { starts.push(token); entry.status = 'ready'; }
     },
-    PanelDownloads:{offline:true},navigator:{onLine:true},Event,
+    PanelDownloads:downloadPanel(true),navigator:{onLine:true},Event,
     $:id => controls[id],
     PanelArcs:{queues:() => [arc('a','smart','6')]},
     smartIsRead:read,bestCopy:copy,issueChoice:choice,
@@ -252,7 +259,7 @@ test('a waiting arc needs a current retry token and an enabled queue, errors rem
 });
 
 test('startup gate, offline delay, automatic replenishment, pause and explicit resume',async () => {
-  const items = [], events = {}, controls = {'#smartPause':{},'#smartResume':{},'#smartStatus':{},'#reader':{hidden:true}};
+  const items = [], events = {}, controls = {'#reader':{hidden:true}};
   const marks = new Set(), translated = [];
   let task;
   const context = {
@@ -266,7 +273,7 @@ test('startup gate, offline delay, automatic replenishment, pause and explicit r
       },
       remove:async id => items.splice(items.findIndex(i => i.id === id),1)
     },
-    PanelDownloads:{offline:false}, navigator:{onLine:false},
+    PanelDownloads:downloadPanel(), navigator:{onLine:false},
     PanelTranslations:{smart:(item,signal,selected)=>{ if (selected()) translated.push(item.issueId); }},
     $:id => controls[id],
     PanelArcs:{queues:() => [{...smart,cursor:0}]},
@@ -278,12 +285,15 @@ test('startup gate, offline delay, automatic replenishment, pause and explicit r
   };
   runInNewContext(scriptSource('smart'),context);
   context.PanelSmart.refresh();
+  const panel = context.PanelDownloads;
+  assert.equal(panel.smart,undefined);
   assert.equal(task,null);
   assert.equal(context.PanelSmart.readingWindow('a').length,0);
   context.PanelSmart.libraryReady();
   assert.deepEqual(Array.from(context.PanelSmart.readingWindow('a'),i=>i.issueId),['1','2','3','5','6']);
   await task();
   assert.equal(items.length,0);
+  assert.equal(panel.smart.status,'Продолжим после подключения к библиотеке.');
   context.navigator.onLine = true;
   events.online();
   await task();
@@ -298,14 +308,18 @@ test('startup gate, offline delay, automatic replenishment, pause and explicit r
   context.PanelSmart.refresh();
   await task();
   assert.deepEqual(items.map(i => i.issueId),['2','3','5','6','7']);
-  controls['#smartPause'].onclick();
+  assert.equal(panel.smart.status,'Очередь арок обновлена.');
+  panel.smart.pause();
+  assert.equal(panel.smart.paused,true);
+  assert.equal(panel.smart.status,'Загрузка арок приостановлена.');
   assert.equal(context.PanelSmart.readingWindow('a').length,0);
   marks.add('2');
   events.online();
   events['panel:arcs']();
   assert.equal(task,null);
   assert.equal(items.length,5);
-  controls['#smartResume'].onclick();
+  panel.smart.resume();
+  assert.equal(panel.smart.paused,false);
   await task();
   assert.deepEqual(items.map(i => i.issueId),['3','5','6','7','8']);
   assert.deepEqual(translated,['1','2','3','5','6','7','8']);
@@ -314,4 +328,8 @@ test('startup gate, offline delay, automatic replenishment, pause and explicit r
   await task();
   assert.deepEqual(items.filter(i=>i.arc).map(i=>i.issueId),['9','1','2']);
   assert.deepEqual(translated,['1','2','3','5','6','7','8']);
+  context.PanelArcs.queues=()=>[];
+  events['panel:arcs']();
+  assert.equal(panel.smart.enabled,false);
+  assert.equal(panel.smart.status,'');
 });

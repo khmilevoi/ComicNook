@@ -1,14 +1,16 @@
 import { volumeGroups } from './profile.js';
-import { $, $$, make } from './dom.js';
-import { artwork, group, localTab, options, persist, render, russian, series, state } from './app.js';
+import { $ } from './dom.js';
+import { group, localTab, options, persist, render, russian, series, state } from './app.js';
 import { arcTree } from './arcs.js';
-import { arcReadingOrder } from './arc-view.js';
-import { bestCopy, chaptersByBook, libraryIssues, mediaType, mostRecent, shelfVolumes, volumeFor, wholeBookForIssue } from './editions.js';
+import { activeQueueForIssue, arcReadingOrder } from './arc-view.js';
+import { bestCopy, chaptersByBook, chapterURL, libraryIssues, marvelURL,
+  mediaType, mostRecent, shelfVolumes, showContents, volumeFor, wholeBookForIssue } from './editions.js';
 
 // The same issue can be present in several editions. Keep one card and point
 // to the preferred local copy without changing the user's Marvel collection.
 let savedOnly = false;
 function clearSavedFilter() { savedOnly = false; }
+function toggleSavedFilter() { savedOnly = !savedOnly; }
 window.smartReadingOrder = () => {
   if (series === localTab) return arcTree(libraryIssues()).books;
   if (arcReadingOrder()) return arcReadingOrder();
@@ -50,29 +52,20 @@ function issueNumber(issue) {
     '.',
   );
 }
-function shelfArt(issue,copy,arcCover = false) {
+function shelfCover(issue,copy,arcCover = false) {
+  if (!copy) return {id:issue.id, title:issue.title, cover:issue.cover};
   const parent = copy.book;
   const offline = window.PanelDownloads?.offline;
   const chapter = issue.localIssue && issue.id.startsWith('local-') &&
     (copy.page !== 1 || copy.last !== parent.pages);
   const cover = chapter ? 'chapters/' + parent.id + '-' + copy.page + '.jpg' : issue.cover;
   const useVolume = !cover || cover === parent.cover || (offline && (chapter || /^https:/i.test(cover)));
-  const frame = artwork(useVolume ? parent : {...issue,cover});
-  const number = issueNumber(issue);
-  const badge = () => {
-    if (!arcCover && number && !frame.querySelector('.issueNo')) frame.append(make('span','issueNo','№' + number));
+  const source = useVolume ? parent : issue;
+  return {
+    id:source.id, title:source.title, cover:useVolume ? parent.cover : cover,
+    fallback:useVolume ? undefined : parent.cover,
+    number:arcCover ? undefined : issueNumber(issue), badge:!!(useVolume || chapter)
   };
-  if (useVolume || chapter) badge();
-  if (!useVolume) {
-    const img = frame.querySelector('img');
-    const fallback = img.onerror;
-    img.onerror = () => {
-      img.onerror = fallback;
-      img.src = parent.cover;
-      badge();
-    };
-  }
-  return frame;
 }
 const issueWord = new Intl.PluralRules('ru');
 function volumeSummary(book,volume) {
@@ -82,19 +75,69 @@ function volumeSummary(book,volume) {
   const word = {one:'выпуск',few:'выпуска'}[issueWord.select(count)] || 'выпусков';
   return count + '\u00a0' + word + ' · ' + pages;
 }
-function showResume(book) {
+function issueProgress(book,copy,queue) {
+  if (book.read) return;
+  // Позиция арки может отличаться от закладки другого выпуска того же тома.
+  const page = queue
+    ? queue.bookmarked && String(queue.books[queue.cursor].id) === String(book.id) && queue.page
+    : copy.book.opened && copy.book.page;
+  if (!page || page < copy.page || page >= copy.last) return;
+  return {current:page-copy.page+1, total:copy.last-copy.page+1, issue:true};
+}
+function bookCard(book) {
+  const copy = !book.local && bestCopy(book.id);
+  const queue = copy && activeQueueForIssue(book);
+  const localIssue = (series === localTab || book.localIssue) && copy;
+  const volume = book.local && volumeFor.get(book.id);
+  const source = copy?.book || (book.local ? book : undefined);
+  const first = source ? copy?.page || 1 : undefined;
+  const last = source ? copy?.last || source.pages : undefined;
+  const progress = copy ? issueProgress(book,copy,queue) : book.local && book.opened
+    ? {current:book.page, total:book.pages, issue:false} : undefined;
+  let label = volume ? 'Оглавление · ' + book.title :
+    'Читать ' + book.title + (copy ? ' на плате' : '');
+  if (progress?.issue) label += ' · Читаю · Страница ' + progress.current + ' из ' + progress.total;
+  return {
+    id:book.id, title:book.title, label,
+    issue:copy ? book.id : undefined, source:source?.id, first, last,
+    detail:book.local ? volumeSummary(book,volume) : localIssue
+      ? 'Стр. ' + copy.page + '–' + copy.last : book.chapter || 'ID ' + book.id,
+    cover:shelfCover(book,localIssue),
+    href:book.local ? '#read/' + book.id : copy ? chapterURL(copy) : marvelURL(book.id),
+    onRead:book.local ? undefined : event => {
+      if (queue && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+        event.preventDefault();
+        window.PanelArcs.open(queue.key,book.id);
+        return;
+      }
+      book.opened = Date.now();
+      rememberIssue(book);
+      persist();
+    },
+    onOpen:volume ? () => showContents(book,volumeFocus.get(book.id)) : undefined,
+    onOptions:() => options(book),
+    contents:localIssue ? {
+      label:'В томе · ' + copy.book.title + ' · ' + book.title,
+      onOpen:() => showContents(copy.book,book.id)
+    } : undefined,
+    onBoard:!!(copy && !localIssue),
+    downloaded:!!source && !!window.PanelDownloads?.saved(source.id,first,last),
+    progress, favorite:!!book.fav, read:!!book.read
+  };
+}
+
+function resumeModel(book) {
   const chapter = chaptersByBook.get(book.id)?.find(({source}) =>
     book.page >= source.page && book.page <= source.last);
   const number = (volumeGroups.find(ids => ids.includes(book.id)) || []).indexOf(book.id) + 1;
   const title = chapter?.issue.title || (number ? mediaType(book.id) : book.title);
   const label = number && chapter ? 'Том ' + number : 'Продолжить';
   const position = 'Стр. ' + book.page + ' из ' + book.pages;
-  const resume = $('#resume');
-  resume.href = '#read/' + book.id + (chapter && state.shelfMode === 'issues' ? '/' + book.page : '');
-  resume.setAttribute('aria-label','Продолжить · ' + title + ' · ' + book.title + ' · ' + position);
-  resume.querySelector('img').src = book.cover;
-  resume.querySelector('strong').textContent = title;
-  resume.querySelector('span').textContent = label + ' · ' + position;
+  return {
+    href:'#read/' + book.id + (chapter && state.shelfMode === 'issues' ? '/' + book.page : ''),
+    label:'Продолжить · ' + title + ' · ' + book.title + ' · ' + position,
+    cover:book.cover, title, detail:label + ' · ' + position
+  };
 }
 function savedVolume(book) {
   return !!window.PanelDownloads?.saved(book.id,1,book.pages);
@@ -174,24 +217,12 @@ function localBooksForShelf(query,issues) {
     if (target) volumeFocus.set(book.id,target.id);
     return !!target;
   });
-  for (const [mode,books] of [['volumes',volumes],['issues',singles]]) {
-    const btn = document.querySelector('[data-mode="' + mode + '"]');
-    btn.setAttribute('aria-pressed',mode === (issues ? 'issues' : 'volumes'));
-    btn.querySelector('span').textContent = books.length;
-  }
-  $('#savedOnly').setAttribute('aria-pressed',savedOnly);
-  return issues ? singles : volumes;
+  return {books:issues ? singles : volumes, volumes:volumes.length, issues:singles.length};
 }
 
-$$('#localShelf [data-mode]').forEach(button => button.onclick = () => {
-  state.shelfMode = button.dataset.mode;
-  state.arcShelf = true;
-  persist(false);
-  render();
-});
-$('#savedOnly').onclick = () => { savedOnly = !savedOnly; render(); };
 window.addEventListener('panel:downloads',() => {
   if (series === localTab && $('#reader').hidden) render();
 });
 
-export { clearSavedFilter, localBooksForShelf, searchMatcher, openShelfIssue, rememberIssue, savedOnly, shelfArt, shelfRecord, showResume, volumeFocus, volumeSummary };
+export { bookCard, clearSavedFilter, localBooksForShelf, searchMatcher, openShelfIssue, rememberIssue,
+  resumeModel, savedOnly, shelfCover, shelfRecord, toggleSavedFilter };

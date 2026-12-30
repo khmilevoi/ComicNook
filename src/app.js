@@ -1,10 +1,13 @@
+import { renderConfirmRemoval } from './confirm-removal.tsx';
+import { renderEditor } from './editor.tsx';
+import { renderBookActions } from './book-actions.tsx';
 import { profile } from './profile.js';
 import { issueOnlyIds } from './book-arcs.js';
-import { bestCopy, chapterURL, chaptersByBook, editionActions, marvelURL, showContents, volumeFor } from './editions.js';
-import { clearSavedFilter, localBooksForShelf, rememberIssue, savedOnly, shelfArt, showResume, volumeFocus, volumeSummary } from './shelf.js';
-import { activeQueueForIssue, renderArcs, resetArcs } from './arc-view.js';
-
-import { $, $$, coverStatus, icon, make } from './dom.js';
+import { bestCopy, chaptersByBook, editionActions } from './editions.js';
+import { bookCard, clearSavedFilter, localBooksForShelf, rememberIssue, resumeModel, savedOnly, shelfCover, toggleSavedFilter } from './shelf.js';
+import { renderArcs, resetArcs } from './arc-view.js';
+import { mountLibrary, orders, syncLabels } from './library.tsx';
+import { $, $$, make, closeOnBackdrop } from './dom.js';
 
 const key = 'panel-library-v1';
 const localTab = '@local';
@@ -58,13 +61,45 @@ function validate(data) {
     issueMarks:cleanMarks(data.issueMarks ?? state.issueMarks),
     arcShelf:true, shelfMode:data.arcShelf && data.shelfMode === 'volumes' ? 'volumes' : 'issues',
     view:data.view === 'list' ? 'list':'grid',
-    order:[...$('#order').options].some(opt => opt.value === data.order) ? data.order : 'default'};
+    order:typeof data.order === 'string' && Object.hasOwn(orders,data.order) ? data.order : 'default'};
 }
 let state = {books:[...original.values()], shelfMode:'issues', view:'list', order:'default'};
-function storageWarning(message) {
-  $('#storageNote').textContent = message;
-  $('#storageNote').hidden = !message;
-}
+let group = 'all', series = '', search = '';
+const byName = new Intl.Collator('ru', {numeric:true,sensitivity:'base'});
+const library = mountLibrary($('#reader'),$('#libraryProfile'),{
+  onAdd:() => edit(),
+  onSearch(value) { search = value; render(); },
+  onFilter(value) { group = value; render(); },
+  onView(value) { state.view = value; persist(); render(); },
+  onOrder(value) { state.order = value; persist(); render(); },
+  onCollection(local) {
+    resetFilters(!local);
+    if (local) series = localTab;
+    render();
+    window.PanelSmart?.refresh();
+  },
+  onMode(mode) {
+    state.shelfMode = mode;
+    state.arcShelf = true;
+    persist(false);
+    render();
+  },
+  onSaved() { toggleSavedFilter(); render(); },
+  onReset() {
+    const local = series === localTab;
+    const empty = !local && !state.books.length && !localBooks.length;
+    resetFilters();
+    if (local) series = localTab;
+    render();
+    if (empty) edit();
+  },
+  async onSync() {
+    if (!progressSync) return;
+    const ok = await progressSync.flush(true);
+    notify(syncLabels[ok ? 'ok' : 'offline'][1]);
+  }
+});
+const {notify, storageWarning, downloads:showDownloads} = library;
 try {
   const saved = localStorage.getItem(key);
   if (saved) state = validate(JSON.parse(saved));
@@ -74,7 +109,14 @@ try {
 }
 let progressSync = null;
 function setProgressSync(sync) { progressSync = sync; }
-function selectLocal() { series = localTab; }
+function selectLocal() { series = localTab; library.enableLocal(); }
+let syncState;
+function setSyncState(name) {
+  if (name === syncState) return;
+  syncState = name;
+  library.sync(name);
+  window.dispatchEvent(new Event('panel:sync'));
+}
 function setLocalBooks(books) { localBooks = books; }
 function persist(push = true) {
   if (localBooks.length) {
@@ -90,233 +132,46 @@ function persist(push = true) {
   if (push && progressSync) progressSync();
   window.PanelSmart?.refresh();
 }
-let timer;
-function notify(message) {
-  const toast = $('#toast');
-  toast.hidden = false;
-  toast.textContent = message;
-  clearTimeout(timer);
-  timer = setTimeout(() => toast.hidden = true, 2800);
-}
-function artwork(book) {
-  const frame = make('span','cover');
-  const fallback = () => {
-    const poster = make('span','poster');
-    poster.setAttribute('aria-hidden','true');
-    poster.style.setProperty('--tone', ['#143995','#ce321b','#6b2574','#006d68'][(Number(book.id)||0)%4]);
-    poster.append(make('small','','PANEL'), make('strong','',book.title), make('small','','ID ' + book.id));
-    frame.querySelector('img')?.remove();
-    frame.prepend(poster);
-  };
-  if (!book.cover) fallback();
-  else {
-    const img = make('img');
-    img.loading = 'lazy';
-    img.decoding = 'async';
-    img.alt = '';
-    img.referrerPolicy = 'no-referrer';
-    img.onerror = fallback;
-    img.src = book.cover;
-    frame.append(img);
-  }
-  return frame;
-}
-function coverProgress(current,total) {
-  const progress = make('span','progress');
-  progress.setAttribute('aria-hidden','true');
-  const fill = make('span');
-  fill.style.width = 100 * current / total + '%';
-  progress.append(fill);
-  return progress;
-}
-function showIssueProgress(link,image,book,copy,queue) {
-  if (book.read) return;
-  // An arc can keep its own place even after another issue in this volume was opened.
-  const page = queue
-    ? queue.bookmarked && String(queue.books[queue.cursor].id) === String(book.id) && queue.page
-    : copy.book.opened && copy.book.page;
-  if (!page || page < copy.page || page >= copy.last) return;
-  const current = page - copy.page + 1;
-  const total = copy.last - copy.page + 1;
-  const progress = coverProgress(current,total);
-  progress.classList.add('issueProgress');
-  image.append(progress);
-  link.setAttribute('aria-label',link.getAttribute('aria-label') + ' · Читаю · Страница ' + current + ' из ' + total);
-}
-function card(book) {
-  const article = make('article');
-  const copy = !book.local && bestCopy(book.id);
-  const queue = copy && activeQueueForIssue(book);
-  const localIssue = (series === localTab || book.localIssue) && copy;
-  const volume = book.local && volumeFor.get(book.id);
-  const link = make(volume ? 'button' : 'a','book');
-  if (volume) {
-    link.setAttribute('aria-haspopup','dialog');
-    link.setAttribute('aria-label','Оглавление · ' + book.title);
-    link.onclick = () => showContents(book,volumeFocus.get(book.id));
-  } else {
-    link.href = book.local ? '#read/' + book.id : copy ? chapterURL(copy) : marvelURL(book.id);
-    link.setAttribute('aria-label','Читать ' + book.title + (copy ? ' на плате' : ''));
-  }
-  if (copy) article.dataset.issue = book.id;
-  if (!book.local) link.addEventListener('click', event => {
-    if (queue && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
-      event.preventDefault();
-      window.PanelArcs.open(queue.key,book.id);
-      return;
-    }
-    book.opened = Date.now();
-    rememberIssue(book);
-    persist();
-  });
-  const image = localIssue ? shelfArt(book,copy) : artwork(book);
-  if (book.local || copy) {
-    const source = copy?.book || book;
-    article.dataset.source = source.id;
-    article.dataset.first = copy?.page || 1;
-    article.dataset.last = copy?.last || source.pages;
-  }
-  if (copy && !localIssue) {
-    image.append(coverStatus('onBoard','server','На плате'));
-  }
-  if (copy) showIssueProgress(link,image,book,copy,queue);
-  if (book.local && book.opened) image.append(coverProgress(book.page,book.pages));
-  if (book.fav || book.read) {
-    const flags = make('span','flags');
-    if (book.fav) flags.append(icon('heart','liked'));
-    if (book.read) flags.append(icon('done'));
-    image.append(flags);
-  }
-  const cap = make('div','caption');
-  const detail = book.local ? volumeSummary(book,volume) : localIssue
-    ? 'Стр. ' + copy.page + '–' + copy.last : book.chapter || 'ID ' + book.id;
-  cap.append(make('h3','', book.title), make('span','meta',detail));
-  link.append(image, cap);
-  const more = make('button','more');
-  more.setAttribute('aria-label','Действия · ' + book.title);
-  more.setAttribute('aria-haspopup','dialog');
-  more.append(icon('dots'));
-  more.onclick = () => options(book);
-  article.append(link, more);
-  if (localIssue) {
-    const open = make('button','contentsButton');
-    open.append(icon('pages'),'В томе',icon('next'));
-    open.setAttribute('aria-label','В томе · ' + copy.book.title + ' · ' + book.title);
-    open.setAttribute('aria-haspopup','dialog');
-    open.onclick = () => showContents(copy.book,book.id);
-    article.append(open);
-  }
-  return article;
-}
-
-let group = 'all', series = '';
-const arcsTab = make('button');
-arcsTab.append(icon('bolt'),'Арки');
-arcsTab.dataset.series = '';
-arcsTab.onclick = () => { resetFilters(); render(); window.PanelSmart?.refresh(); };
-$('.series').append(arcsTab);
-const byName = new Intl.Collator('ru', {numeric:true,sensitivity:'base'});
 function resetFilters(resetPath = true) {
   if (resetPath) resetArcs();
   clearSavedFilter();
   group = 'all';
   series = '';
-  $('#query').value = '';
+  search = '';
   $('.series').scrollLeft = 0;
 }
 function render() {
-  const query = $('#query').value.trim().toLowerCase();
-  $('#clear').hidden = !$('#query').value;
-  $('#order').value = state.order;
-  $('#orderText').textContent = $('#order').selectedOptions[0].textContent;
-  for (const [type,value] of [['filter',group],['view',state.view],['series',series]]) {
-    for (const btn of $$('[data-' + type + ']')) btn.setAttribute('aria-pressed', btn.dataset[type] === value);
-  }
+  const query = search.trim().toLowerCase();
   const onPi = series === localTab;
-  $('#syncNow').hidden = !onPi || !progressSync;
   const issues = onPi && state.shelfMode === 'issues';
-  const volumesView = onPi && !issues;
-  $('#localShelf').hidden = !onPi;
-  $('#query').placeholder = onPi ? 'Поиск по названию или номеру' : 'Поиск по аркам и выпускам';
-  const source = onPi ? localBooksForShelf(query,issues) : state.books;
+  const shelf = onPi ? localBooksForShelf(query,issues) : null;
+  const source = shelf?.books ?? state.books;
   const recent = onPi && !query && !savedOnly && group === 'all' && localBooks.filter(b =>
     (issues || !issueOnlyIds.has(b.id)) && b.opened && b.page < b.pages && !b.read &&
     (!window.PanelDownloads?.offline || window.PanelOffline?.has(b.id,b.page)))
     .sort((a,b) => b.opened - a.opened)[0];
   const recentIssue = recent && chaptersByBook.get(recent.id)?.find(({source}) =>
     recent.page >= source.page && recent.page <= source.last)?.issue;
-  $('.resuming').hidden = !recent || !!recentIssue && window.PanelArcs.queues().some(arc =>
+  const inArc = recentIssue && window.PanelArcs.queues().some(arc =>
     !arc.done && arc.books.some(issue => String(issue.id) === String(recentIssue.id)));
-  if (recent) showResume(recent);
-  const {books,cards,count} = renderArcs(source,onPi ? (issues ? 'local' : '') : 'catalog',
+  const {books,cards,count,active,header} = renderArcs(source,onPi ? (issues ? 'local' : '') : 'catalog',
     query,group,savedOnly);
-  $('[data-filter="all"]').textContent = volumesView ? 'Все тома' :
-    cards ? ($('#arcView').hidden ? 'Все арки' : 'Все ветки') : 'Все выпуски';
   if (state.order === 'name') books.sort((a,b) => byName.compare(a.title,b.title));
   if (state.order === 'recent') books.sort((a,b) => (b.opened||0) - (a.opened||0));
   if (state.order === 'new') books.reverse();
-  $('#total').textContent = count ?? books.length;
-  const shelf = $('#shelf');
-  shelf.classList.toggle('list', state.view === 'list');
-  shelf.setAttribute('aria-label',volumesView ? 'Тома' : cards ? 'Арки' : 'Выпуски');
-  shelf.replaceChildren(...(cards || books.map(card)));
-  window.PanelDownloads?.markShelf();
-  shelf.hidden = !shelf.childElementCount;
-  $('.empty').hidden = !shelf.hidden;
-  if (shelf.hidden) {
-    let title = 'Ничего не найдено', hint = 'Попробуй другое название или сбрось фильтры.';
-    const emptyLibrary = !onPi && !source.length && !localBooks.length;
-    if (emptyLibrary) {
-      title = 'Библиотека пуста';
-      hint = 'Добавь первый выпуск по ссылке Marvel или его ID.';
-    } else if (!query && group === 'all' && onPi && savedOnly) {
-      title = volumesView ? 'Нет скачанных томов' : 'Нет скачанных выпусков';
-      hint = volumesView ? 'Отдельно скачанные главы ищи в разделе «Выпуски».' : 'Скачай выпуск через меню «…» или из оглавления тома.';
-    } else if (!query && group !== 'all') {
-      title = group === 'fav' ? 'Здесь пока нет избранного' : volumesView ? 'Нет прочитанных томов' : 'Нет прочитанных выпусков';
-      hint = 'Нажми «…» рядом с названием и выбери нужную отметку.';
-    }
-    $('.empty h2').textContent = title;
-    $('.empty p').textContent = hint;
-    $('.empty button').textContent = emptyLibrary ? 'Добавить выпуск' : volumesView ? 'Показать все тома' : cards ? 'Показать все арки' : 'Показать все выпуски';
-    $('.empty button').onclick = () => {resetFilters(); if (onPi) series = localTab; render(); if (emptyLibrary) edit();};
-  }
+  library.show({
+    query:search, group, view:state.view, order:state.order, local:onPi, mode:state.shelfMode,
+    volumes:shelf?.volumes, issues:shelf?.issues, savedOnly, canSync:onPi && !!progressSync,
+    total:count ?? books.length, emptyLibrary:!onPi && !source.length && !localBooks.length,
+    resume:recent && !inArc ? resumeModel(recent) : undefined,
+    active, header, cards, books:books.map(bookCard)
+  });
+  window.PanelDownloads?.refreshPanel();
 }
 window.addEventListener('panel:arcs', () => {
   if ($('#reader').hidden) render();
 });
-$$('[data-filter]').forEach(btn => btn.onclick = () => {group = btn.dataset.filter; render();});
-$$('[data-view]').forEach(btn => btn.onclick = () => {state.view = btn.dataset.view; persist(); render();});
-$('#order').onchange = e => {state.order = e.target.value; persist(); render();};
-$('#query').oninput = render;
-$('#clear').onclick = () => {$('#query').value = ''; render(); $('#query').focus();};
-$('#find').onclick = () => {
-  const open = $('.searchbox').classList.toggle('open');
-  $('#find').setAttribute('aria-expanded', open);
-  if (open) $('#query').focus();
-  else {$('#query').value = ''; render();}
-};
-const readerSettings = $('#readerSettings');
-const openReaderSettings = $('#openReaderSettings');
-openReaderSettings.onclick = () => {
-  $('#jumpForm').hidden = true;
-  readerSettings.showModal();
-  openReaderSettings.setAttribute('aria-expanded','true');
-};
-readerSettings.onclose = () => {
-  openReaderSettings.setAttribute('aria-expanded','false');
-  if (!$('#reader').hidden) openReaderSettings.focus({preventScroll:true});
-};
-window.addEventListener('hashchange',() => {
-  if (readerSettings.open) readerSettings.close();
-});
-$$('.close,.closeDialog').forEach(button => button.onclick = () => button.closest('dialog').close());
-$$('dialog').forEach(dialog => dialog.addEventListener('click', event => {
-  if (event.target !== dialog) return;
-  const rect = dialog.getBoundingClientRect();
-  if (event.clientX < rect.left || event.clientX > rect.right ||
-      event.clientY < rect.top || event.clientY > rect.bottom) dialog.close();
-}));
+$$('dialog').forEach(dialog => dialog.addEventListener('click',closeOnBackdrop));
 function update(dialog, message) {
   persist();
   dialog.close();
@@ -325,151 +180,81 @@ function update(dialog, message) {
 }
 function options(book) {
   const actions = $('#actions');
-  $('.editTop .cover')?.remove();
   const source = !book.local && bestCopy(book.id);
-  $('.editTop').prepend(source ? shelfArt(book,source) : artwork(book));
-  $('#bookName').textContent = book.title;
-  $('.editTop .meta').textContent = book.local ? 'На плате · ' + book.pages + ' стр.'
-    : book.localIssue ? 'На плате · ' + bestCopy(book.id).book.title : [book.year, 'ID ' + book.id].filter(Boolean).join(' · ');
-  $('#edit').hidden = $('#remove').hidden = !!(book.local || book.localIssue);
-  editionActions(book, actions);
-  $('#restartBook')?.remove();
-  if (book.local && book.opened) {
-    const restart = make('button','action');
-    restart.id = 'restartBook';
-    restart.append(icon('pages'),'Читать сначала');
-    restart.onclick = () => {
+  const editable = !book.local && !book.localIssue;
+  renderBookActions(actions, {
+    title:book.title,
+    meta:book.local ? 'На плате · ' + book.pages + ' стр.'
+      : book.localIssue ? 'На плате · ' + source.book.title : [book.year, 'ID ' + book.id].filter(Boolean).join(' · '),
+    cover:source ? shelfCover(book,source) : book,
+    choices:editionActions(book,actions),
+    favorite:!!book.fav,
+    read:!!book.read,
+    onFavorite() {
+      book.fav = !book.fav;
+      rememberIssue(book);
+      update(actions, book.fav ? 'Выпуск в избранном':'Убрано из избранного');
+    },
+    onRead() {
+      book.read = !book.read;
+      rememberIssue(book);
+      update(actions, book.read ? 'Прочитано':'Отметка снята');
+    },
+    onRestart:book.local && book.opened ? () => {
       book.page = 1;
       book.read = false;
       persist();
       actions.close();
       location.hash = 'read/' + book.id;
-    };
-    actions.append(restart);
-  }
-  $('#favorite span').textContent = book.fav ? 'Убрать из избранного':'В избранное';
-  $('#readIt span').textContent = book.read ? 'Снять отметку о прочтении':'Отметить прочитанным';
-  $('#favorite').onclick = () => {
-    book.fav = !book.fav;
-    rememberIssue(book);
-    update(actions, book.fav ? 'Выпуск в избранном':'Убрано из избранного');
-  };
-  $('#readIt').onclick = () => {
-    book.read = !book.read;
-    rememberIssue(book);
-    update(actions, book.read ? 'Прочитано':'Отметка снята');
-  };
-  if (book.localIssue || book.local) {
-    $('#edit').onclick = $('#remove').onclick = null;
-    actions.showModal();
-    return;
-  }
-  $('#edit').onclick = () => {actions.close(); edit(book);};
-  $('#remove').onclick = () => {
-    actions.close();
-    $('#removeName').textContent = book.title;
-    $('#confirmRemove').onclick = () => {
-      state.books = state.books.filter(b => b.id !== book.id);
-      update($('#confirm'),'Выпуск удалён из библиотеки');
-    };
-    $('#confirm').showModal();
-  };
+    } : undefined,
+    onEdit:editable ? () => { actions.close(); edit(book); } : undefined,
+    onRemove:editable ? () => { actions.close(); confirmRemoval(book); } : undefined,
+    onClose:() => actions.close(),
+  });
   actions.showModal();
 }
 
-let editing, fileCover, previewTimer;
-const editor = $('#editor');
-function showPreview(src) {
-  $('.upload .cover')?.remove();
-  if (src) {
-    const preview = artwork({id:'1', title:'?' ,cover:src});
-    $('.upload').prepend(preview);
-  }
-  $('#coverUrl').placeholder = fileCover ? 'Файл выбран' : 'https://…';
+function confirmRemoval(book) {
+  const dialog = $('#confirm');
+  renderConfirmRemoval(dialog, {
+    title:book.title,
+    onCancel:() => dialog.close(),
+    onRemove() {
+      state.books = state.books.filter(b => b.id !== book.id);
+      update(dialog,'Выпуск удалён из библиотеки');
+    }
+  });
+  dialog.showModal();
 }
+
+const editor = $('#editor');
 function edit(book = null) {
-  editing = book;
-  $('#form').reset();
-  $('#error').textContent = '';
-  $('#address').value = book?.id || '';
-  $('#name').value = book?.title || '';
-  $('#editTitle').textContent = book ? 'Изменить выпуск':'Добавить выпуск';
-  $('#save').textContent = book ? 'Сохранить':'Добавить';
-  $('.backup').hidden = !!book;
-  fileCover = book?.cover?.startsWith('data:') ? book.cover : '';
-  $('#coverUrl').value = fileCover ? '' : book?.cover || '';
-  showPreview(book?.cover);
-  $('#name').placeholder = 'Например, New Avengers #1';
+  renderEditor(editor, {
+    book,
+    lookup:address => original.get(issueID(address)),
+    safeImage,
+    onSave:(address,title,url,fileCover) => saveBook(book,address,title,url,fileCover),
+    onExport:exportLibrary,
+    onImport:importLibrary,
+    onClose:() => editor.close()
+  });
   editor.showModal();
   $('#address').focus();
 }
-$('#add').onclick = () => edit();
-$('#address').oninput = () => {
-  $('#error').textContent = '';
-  const book = original.get(issueID($('#address').value));
-  if (!editing) {
-    $('#name').placeholder = book?.title || 'Например, New Avengers #1';
-    if (!fileCover && !$('#coverUrl').value) showPreview(book?.cover);
-  }
-};
-$('#coverUrl').oninput = () => {
-  clearTimeout(previewTimer);
-  fileCover = '';
-  previewTimer = setTimeout(() => showPreview(safeImage($('#coverUrl').value)), 450);
-};
-$('#pick').onclick = () => $('#file').click();
-$('#file').onchange = async event => {
-  const file = event.target.files[0];
-  if (!file) return;
-  event.target.value = '';
-  const formBook = editing;
-  const url = URL.createObjectURL(file);
-  $('#save').disabled = true;
-  try {
-    if (!['image/jpeg','image/webp','image/png'].includes(file.type) || file.size > 16000000) throw Error();
-    const img = new Image();
-    img.src = url;
-    await img.decode();
-    if (formBook !== editing || !editor.open) return;
-    const canvas = document.createElement('canvas');
-    const scale = Math.min(1,480/img.width,720/img.height);
-    canvas.width = Math.max(1,Math.round(img.width*scale));
-    canvas.height = Math.max(1,Math.round(img.height*scale));
-    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-    fileCover = canvas.toDataURL('image/jpeg',0.85);
-    $('#coverUrl').value = '';
-    $('#error').textContent = '';
-    showPreview(fileCover);
-  } catch {
-    $('#error').textContent = 'Выбери изображение JPEG, PNG или WebP до 16 МБ.';
-  } finally {
-    URL.revokeObjectURL(url);
-    $('#save').disabled = false;
-  }
-};
-$('#form').onsubmit = event => {
-  event.preventDefault();
-  const id = issueID($('#address').value);
-  if (!id) {
-    $('#error').textContent = 'Введи числовой ID или ссылку marvelcomicsapp.com/issues/… либо /viewer/…';
-    return;
-  }
+
+function saveBook(editing,address,name,url,fileCover) {
+  const id = issueID(address);
+  if (!id) return 'Введи числовой ID или ссылку marvelcomicsapp.com/issues/… либо /viewer/…';
   const duplicate = state.books.find(b => b.id === id && b !== editing);
-  if (duplicate) {
-    $('#error').textContent = 'Уже в библиотеке — ' + duplicate.title;
-    return;
-  }
-  const url = $('#coverUrl').value.trim();
+  if (duplicate) return 'Уже в библиотеке — ' + duplicate.title;
   if (url && !safeImage(url).startsWith('https://')) {
-    $('#error').textContent = 'Для обложки нужна ссылка https:// или файл с устройства.';
-    return;
+    return 'Для обложки нужна ссылка https:// или файл с устройства.';
   }
   const known = original.get(id);
   if (!editing && state.books.length >= 3000) {
-    $('#error').textContent = 'В библиотеке уже 3000 выпусков. Удали один из них перед добавлением.';
-    return;
+    return 'В библиотеке уже 3000 выпусков. Удали один из них перед добавлением.';
   }
-  const title = $('#name').value.trim() || known?.title || 'Выпуск №' + id;
+  const title = name || known?.title || 'Выпуск №' + id;
   const cover = fileCover || url || known?.cover || '';
   const book = {...known, id, title, cover};
   if (editing) {
@@ -481,8 +266,8 @@ $('#form').onsubmit = event => {
   }
   update(editor, editing ? 'Изменения сохранены':'Выпуск добавлен');
   if (!editing) window.scrollTo(0,0);
-};
-$('#downloadData').onclick = () => {
+}
+function exportLibrary() {
   const url = URL.createObjectURL(new Blob([JSON.stringify(state)], {type:'application/json'}));
   const link = make('a');
   link.href = url;
@@ -491,27 +276,20 @@ $('#downloadData').onclick = () => {
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
-};
-$('#loadData').onclick = () => $('#importFile').click();
-$('#importFile').onchange = async event => {
-  const file = event.target.files[0];
-  if (!file) return;
-  event.target.value = '';
-  try {
-    if (file.size > 16000000) throw Error();
-    const data = validate(JSON.parse(await file.text()));
-    if (!window.confirm('Заменить текущую библиотеку данными из файла? Выпусков в файле — ' + data.books.length + '.')) return;
-    state = data;
-    restoreLocal();
-    resetFilters();
-    if (localBooks.length) series = localTab;
-    update(editor,'Библиотека загружена');
-  } catch {
-    $('#error').textContent = 'Не удалось прочитать файл. Выбери JSON из экспорта Panel.';
-  }
-};
+}
+
+async function importLibrary(file) {
+  if (file.size > 16000000) throw Error();
+  const data = validate(JSON.parse(await file.text()));
+  if (!window.confirm('Заменить текущую библиотеку данными из файла? Выпусков в файле — ' + data.books.length + '.')) return;
+  state = data;
+  restoreLocal();
+  resetFilters();
+  if (localBooks.length) series = localTab;
+  update(editor,'Библиотека загружена');
+}
 window.addEventListener('pageshow', event => {
   if (event.persisted && state.order === 'recent') render();
 });
 
-export { artwork, byName, defaults, group, localBooks, localTab, notify, options, persist, progressSync, render, resetFilters, restoreLocal, russian, selectLocal, series, setLocalBooks, setProgressSync, state, validID };
+export { byName, defaults, group, localBooks, localTab, notify, options, persist, progressSync, render, resetFilters, restoreLocal, russian, selectLocal, series, setLocalBooks, setProgressSync, setSyncState, showDownloads, state, syncState, validID };

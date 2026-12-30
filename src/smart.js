@@ -61,10 +61,14 @@ import { issueChoice } from './downloads.js';
     return;
   }
   const store = root.PanelOffline;
-  const status = $('#smartStatus'), pauseButton = $('#smartPause'), resumeButton = $('#smartResume');
-  if (!store || !status || !root.PanelDownloads) return;
+  if (!store || !root.PanelDownloads) return;
   const key = 'panel-arcs-paused-v1';
   let running = false, timer, active, dirty = false, loaded = false, paused = false, previous;
+  let enabled = false, status = '';
+  function showStatus(message = status) {
+    status = message;
+    root.PanelDownloads.setSmartControls({enabled,paused,status,pause,resume});
+  }
   function restore() {
     try { paused = localStorage.getItem(key) === '1'; } catch {}
   }
@@ -89,8 +93,7 @@ import { issueChoice } from './downloads.js';
     clearTimeout(timer);
     if (!loaded) return;
     const arcs = queues();
-    if (pauseButton) pauseButton.hidden = !arcs.length || paused;
-    if (resumeButton) resumeButton.hidden = !arcs.length || !paused;
+    enabled = !!arcs.length;
     if (running) dirty = true;
     const job = store.background?.();
     if (active || job?.managed) {
@@ -106,10 +109,8 @@ import { issueChoice } from './downloads.js';
         root.PanelTransfers.stop(job.id).catch(error => notify(error.message));
       }
     }
-    if (!arcs.length || paused) {
-      status.textContent = arcs.length ? 'Загрузка арок приостановлена.' : '';
-      return;
-    }
+    if (!enabled || paused) return showStatus(enabled ? 'Загрузка арок приостановлена.' : '');
+    showStatus();
     if (!running) timer = setTimeout(run,250);
   }
   async function run(retryToken) {
@@ -121,14 +122,14 @@ import { issueChoice } from './downloads.js';
       while (!paused && !dirty) {
         const state = store.snapshot();
         if (state.active) {
-          status.textContent = state.background?.managed ? backgroundStatus(state.background) : 'Ждём завершения загрузки.';
+          showStatus(state.background?.managed ? backgroundStatus(state.background) : 'Ждём завершения загрузки.');
           return;
         }
         const arcs = queues();
         if (!arcs.length) return;
         const {remove,promote,next,remaining,cancelled} = plan(arcs,root.smartIsRead,bestCopy,state.items,issueChoice,open,previous);
         if (cancelled) {
-          status.textContent = 'Загрузка арок остановлена. Нажми «Продолжить» у выпуска «'+cancelled.title+'».';
+          showStatus('Загрузка арок остановлена. Нажми «Продолжить» у выпуска «'+cancelled.title+'».');
           return;
         }
         if (promote.size) {
@@ -141,21 +142,21 @@ import { issueChoice } from './downloads.js';
         }
         if (paused || dirty) return;
         if (!next) {
-          status.textContent = 'Очередь арок обновлена.';
+          showStatus('Очередь арок обновлена.');
           return;
         }
         const {item} = next;
         if (item.status === 'waiting' && item.retry.token !== retryToken) {
-          status.textContent = 'Продолжим после подключения к библиотеке.';
+          showStatus('Продолжим после подключения к библиотеке.');
           root.dispatchEvent(new Event('panel:retry-arc'));
           return;
         }
         if (retryToken && item.retry?.token !== retryToken) return;
         if (!navigator.onLine || (!retryToken && root.PanelDownloads.offline)) {
-          status.textContent = 'Продолжим после подключения к библиотеке.';
+          showStatus('Продолжим после подключения к библиотеке.');
           return;
         }
-        status.textContent = next.title+' · '+item.title+' · Осталось '+remaining;
+        showStatus(next.title+' · '+item.title+' · Осталось '+remaining);
         active = next;
         const translate = item.smart && !item.status && root.PanelTranslations
           ? (entry,signal) => root.PanelTranslations.smart(entry,signal,() =>
@@ -169,14 +170,14 @@ import { issueChoice } from './downloads.js';
         retryToken = undefined;
         active = null;
         const updated = store.snapshot();
-        if (updated.background?.managed) status.textContent = backgroundStatus(updated.background);
+        if (updated.background?.managed) showStatus(backgroundStatus(updated.background));
         if (updated.items.find(i => i.id === item.id)?.status !== 'ready') return;
       }
     } catch (error) {
       if (!paused && store.snapshot().items.some(i => i.id === active?.item.id && i.retry)) {
-        status.textContent = 'Продолжим после подключения к библиотеке.';
+        showStatus('Продолжим после подключения к библиотеке.');
         root.dispatchEvent(new Event('panel:retry-arc'));
-      } else if (!paused) status.textContent = error.message;
+      } else if (!paused) showStatus(error.message);
       dirty = false;
     } finally {
       active = null;
@@ -205,8 +206,6 @@ import { issueChoice } from './downloads.js';
     root.PanelTranslations?.refresh?.();
   }};
   restore();
-  if (pauseButton) pauseButton.onclick = pause;
-  if (resumeButton) resumeButton.onclick = resume;
   root.addEventListener('storage',event => {
     if (event.key === key || event.key === null) { restore(); refresh(); }
   });

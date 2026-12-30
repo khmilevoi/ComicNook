@@ -2,7 +2,8 @@ import { expect, test } from './fixtures.mjs';
 
 test.use({
   serviceWorkers: 'allow',
-  launchOptions: { args: ['--disable-blink-features=BackgroundFetch'] },
+  // После обновления прогресса скругления карточек не должны зависеть от прошлого кадра.
+  launchOptions: { args: ['--disable-blink-features=BackgroundFetch', '--disable-partial-raster'] },
 });
 
 // Порядок в каталоге специально отличается от порядка чтения.
@@ -100,7 +101,9 @@ test('Выбор издания в импортированной арке', {
   await expect(button(nav, '1989')).toHaveAttribute('aria-pressed', 'true');
   await button(nav, 'UK 1990').click();
   await expect(button(nav, 'UK 1990')).toHaveAttribute('aria-pressed', 'true');
+  await expect(button(nav, 'UK 1990')).toBeFocused();
   await expect(shelf.locator('h3')).toHaveText(['История · UK 1990']);
+  await preview(page, nav, 'copy');
   await button(nav, 'Начать арку').click();
   await page.getByRole('dialog', { name: 'История' }).getByRole('button', { name: /По пять/ }).click();
   await expect(page).toHaveURL('/#read/sample-1/1');
@@ -109,12 +112,13 @@ test('Выбор издания в импортированной арке', {
   )).toEqual([['sample-1', 'ready']]);
 });
 
-async function preview(page, testInfo, name) {
+async function preview(page, region, name) {
+  await page.mouse.move(0, 0);
   await page.evaluate(() => document.fonts.ready.then(() => true));
   // Полка может перерисоваться, а обложка выпуска — смениться на обложку тома.
   // Декодируем актуальные изображения и не скрываем ошибку того же файла.
   await page.waitForFunction(async () => {
-    const images = [...document.querySelectorAll('#shelf .arcCard img')];
+    const images = [...document.querySelectorAll('#shelf .arcCard img, #activeArcs:not([hidden]) img')];
     if (!images.every((image) => {
       const box = image.getBoundingClientRect();
       return box.bottom <= 0 || box.top >= innerHeight || (image.complete && image.naturalWidth > 0);
@@ -130,10 +134,12 @@ async function preview(page, testInfo, name) {
     }));
     return images.every(current);
   });
-  await page.screenshot({ path: testInfo.outputPath(name + '.png'), animations: 'disabled' });
+  await page.evaluate(() => new Promise((resolve) =>
+    requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect(region).toHaveScreenshot(name + '.png');
 }
 
-test('Каталог арок, список и сетка, переходы по веткам и возврат', async ({ page }, testInfo) => {
+test('Каталог арок, список и сетка, переходы по веткам и возврат', async ({ page }) => {
   const shelf = page.locator('#shelf');
   const nav = page.locator('#arcView');
   const doom = button(shelf, 'Думсдей');
@@ -145,14 +151,14 @@ test('Каталог арок, список и сетка, переходы по
   await expect(button(shelf, 'Transmetropolitan')).toBeVisible();
   await expect(polar).toBeVisible();
   await expect(shelf).toHaveClass(/\blist\b/);
-  await preview(page, testInfo, 'arcs-list');
+  await preview(page, shelf, 'arcs-list');
   await expect(heading).toHaveText(title);
   await expect(heading).not.toHaveCSS('white-space', 'nowrap');
   expect(await heading.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
   await button(page, 'Сетка').click();
   await expect(shelf).not.toHaveClass(/\blist\b/);
   await expect(doom.locator('.cover')).toBeVisible();
-  await preview(page, testInfo, 'arcs-grid');
+  await preview(page, shelf, 'arcs-grid');
   // В обратной сортировке эти две карточки в одном ряду при 2, 3 и 6 колонках.
   await page.getByLabel('Сортировка').selectOption('new');
   await kingdom.evaluate((card) => card.scrollIntoView({ block: 'center' }));
@@ -174,13 +180,13 @@ test('Каталог арок, список и сетка, переходы по
     };
   });
   expect(await layout(kingdom)).toEqual(await layout(polar));
-  await preview(page, testInfo, 'arcs-grid-long-title');
+  await preview(page, kingdom, 'arcs-grid-long-title');
   await page.getByLabel('Сортировка').selectOption('default');
   await doom.click();
   await expect(nav.getByRole('heading', { name: 'Думсдей' })).toBeVisible();
   await expect(button(nav, 'Начать арку')).toBeVisible();
   await expect(button(shelf, 'Путь к Бесконечности')).toBeVisible();
-  await preview(page, testInfo, 'arcs-doomsday');
+  await preview(page, nav, 'arcs-doomsday');
   await button(shelf, 'Путь к Бесконечности').click();
   await expect(button(shelf, 'Столкновение миров')).toBeVisible();
   await button(nav, 'Назад').click();
@@ -189,7 +195,7 @@ test('Каталог арок, список и сетка, переходы по
   await button(shelf, 'Polar Trail').click();
   await expect(shelf.locator('.arcCard')).toHaveCount(3);
   await expect(button(nav, 'Отдельные выпуски')).toHaveAttribute('aria-pressed', 'true');
-  await preview(page, testInfo, 'arcs-polar');
+  await preview(page, nav, 'arcs-polar');
   await button(shelf, 'Polar Trail · Том 3').click();
   await expect(shelf.locator('h3')).toHaveText([books[4].title, books[3].title]);
   await button(nav, 'Все арки').click();
@@ -198,7 +204,7 @@ test('Каталог арок, список и сетка, переходы по
   await expect(doom).toBeVisible();
 });
 
-test('Одна арка Polar Trail с выбором издания и общим продолжением', async ({ page }, testInfo) => {
+test('Одна арка Polar Trail с выбором издания и общим продолжением', async ({ page }) => {
   const nav = page.locator('#arcView');
   const shelf = page.locator('#shelf');
   const editions = nav.getByRole('group', { name: 'Издание' });
@@ -213,10 +219,12 @@ test('Одна арка Polar Trail с выбором издания и общи
   ]);
   await button(nav, 'Назад').click();
   await deluxe.click();
+  await expect(deluxe).toBeFocused();
   await expect(deluxe).toHaveAttribute('aria-pressed', 'true');
   await expect(separate).toHaveAttribute('aria-pressed', 'false');
   await expect(shelf.locator('.arcCard')).toHaveCount(3);
-  await preview(page, testInfo, 'polar-deluxe');
+  await preview(page, nav, 'polar-deluxe');
+  await preview(page, shelf, 'polar-branches');
   await button(nav, 'Все арки').click();
   await button(shelf, 'Polar Trail').click();
   await expect(deluxe).toHaveAttribute('aria-pressed', 'true');
@@ -299,13 +307,17 @@ test('Арка из одного выпуска показывает прочи�
 
   const progress = '2 из 3 стр. · 67%';
   await expect(nav.locator('.arcProgress')).toHaveText(progress);
+  await expect(nav.locator('progress')).toHaveAttribute('aria-valuetext', progress);
+  await preview(page, nav, 'arc-progress');
   await button(nav, 'Назад').click();
   await expect(card.locator('.arcProgress')).toHaveText(progress);
+  await expect(card).toHaveAttribute('aria-description', progress);
   await button(page, 'На плате').click();
   const active = page.locator('#activeArcs .arcResume');
   await expect(active.locator('.arcProgress')).toHaveText(progress + ' · Продолжить');
   await expect(active.locator('progress')).toHaveJSProperty('max', 3);
   await expect(active.locator('progress')).toHaveJSProperty('value', 2);
+  await preview(page, page.locator('#activeArcs'), 'active');
   await active.click();
   await expect(page).toHaveURL('/#read/autumn/2');
   await expect(image).toHaveJSProperty('naturalWidth', 320);

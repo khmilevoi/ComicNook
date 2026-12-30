@@ -1,48 +1,65 @@
-const { component } = require('./component.cjs');
+const { component, jsx } = require('./component.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { scriptSource } = require('../tools/script-source.cjs');
 const { runInNewContext } = require('node:vm');
 
-function coverFixture() {
-  let state;
-  const { Cover } = component('cover', {
-    'preact/hooks': {
-      useState: (initial) => [
-        state ?? initial,
-        (value) => {
-          state = value;
-        },
-      ],
-    },
-  });
-  let key;
-  return (model) => {
-    const image = Cover({ model }).props.children[0];
-    if (image.key !== key) state = undefined;
-    key = image.key;
-    return image.type(image.props).props.children;
-  };
+const { Cover } = component('cover', { '@reatom/jsx': jsx });
+const { shelfCover: bindCover } = component('book-card', { '@reatom/jsx': jsx });
+
+test('Полка переиспользует загруженную обложку и обновляет её после ошибки или смены издания', () => {
+  let cover = { id: 'a', title: 'Выпуск', cover: 'issue.jpg', fallback: 'a.jpg' };
+  const draw = bindCover(
+    () => ({ cover }),
+    ({ cover: src }) => ({
+      src,
+      querySelector(selector) {
+        assert.equal(selector, 'img');
+        return this.src ? { getAttribute: name => name === 'src' && this.src } : null;
+      },
+    }),
+  );
+  const first = draw();
+  cover = { ...cover };
+  assert.equal(draw(), first);
+  first.src = cover.fallback;
+  assert.equal(draw(), first);
+  for (const patch of [{}, { fallback: 'b.jpg' }, { id: 'b' }]) {
+    const previous = draw();
+    cover = { ...cover, ...patch };
+    assert.notEqual(draw(), previous);
+    assert.equal(draw().src, 'issue.jpg');
+  }
+  const poster = draw();
+  poster.src = null;
+  cover = { ...cover };
+  assert.notEqual(draw(), poster);
+});
+
+function coverFixture(model) {
+  const [image, badge] = Cover({ model }).props.children;
+  return () => [image(), badge()];
 }
 
 test('Смена издания или резервной обложки сбрасывает ошибки общих адресов', () => {
-  const draw = coverFixture();
   const issue = { id: 'a', title: 'Выпуск', cover: 'issue.jpg', fallback: 'a.jpg', number: '3' };
-  const [first, noBadge] = draw(issue);
+  const draw = coverFixture(issue);
+  const [first, noBadge] = draw();
   assert.equal(first.props.src, 'issue.jpg');
   assert.ok(!noBadge);
-  first.props.onError();
-  const [volume, badge] = draw(issue);
+  first.props['on:error']();
+  const [volume, badge] = draw();
   assert.equal(volume.props.src, 'a.jpg');
   assert.equal(badge.props.children, '№3');
-  volume.props.onError();
-  assert.equal(draw(issue)[0].props.class, 'poster');
+  volume.props['on:error']();
+  assert.equal(draw()[0].props.class, 'poster');
   const other = { ...issue, fallback: 'b.jpg' };
-  const [retry] = draw(other);
+  const redraw = coverFixture(other);
+  const [retry] = redraw();
   assert.equal(retry.props.src, 'issue.jpg');
-  retry.props.onError();
-  assert.equal(draw(other)[0].props.src, 'b.jpg');
-  assert.equal(draw({ ...other, id: 'b' })[0].props.src, 'issue.jpg');
+  retry.props['on:error']();
+  assert.equal(redraw()[0].props.src, 'b.jpg');
+  assert.equal(coverFixture({ ...other, id: 'b' })()[0].props.src, 'issue.jpg');
 });
 
 test('После восстановления связи полка повторяет запрос по прежнему адресу', () => {
@@ -51,16 +68,16 @@ test('После восстановления связи полка повтор
   });
   const book = { id: 'volume', title: 'Том', cover: 'cover.jpg', pages: 10 };
   for (const copy of [undefined, { book, page: 1, last: 10 }]) {
-    const draw = coverFixture();
     const model = shelfCover(book, copy);
-    draw(model)[0].props.onError();
-    assert.equal(draw(model)[0].props.class, 'poster');
-    assert.equal(draw(shelfCover(book, copy))[0].props.src, 'cover.jpg');
+    const draw = coverFixture(model);
+    draw()[0].props['on:error']();
+    assert.equal(draw()[0].props.class, 'poster');
+    assert.equal(coverFixture(shelfCover(book, copy))()[0].props.src, 'cover.jpg');
   }
 });
 
 test('Без адреса изображения отображается заглушка с названием и идентификатором', () => {
-  const [poster] = coverFixture()({ id: '12', title: 'Выпуск' });
+  const [poster] = coverFixture({ id: '12', title: 'Выпуск' })();
   assert.equal(poster.props.class, 'poster');
   assert.equal(poster.props.children[1].props.children, 'Выпуск');
   assert.equal(poster.props.children[2].props.children, 'ID 12');

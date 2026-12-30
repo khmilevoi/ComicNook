@@ -1,4 +1,4 @@
-import { render } from 'preact';
+import * as jsx from '@reatom/jsx';
 
 interface ReaderSettingsProps {
   onClose: () => void;
@@ -13,35 +13,35 @@ function ReaderSettings(props: ReaderSettingsProps) {
     <>
       <div class="row">
         <h2 id="readerSettingsTitle">Настройки чтения</h2>
-        <button class="close" onClick={props.onClose} aria-label="Закрыть">
-          <svg class="i">
-            <use href="#cross" />
-          </svg>
+        <button class="close" on:click={props.onClose} aria-label="Закрыть">
+          <svg:svg class="i">
+            <svg:use href="#cross" />
+          </svg:svg>
         </button>
       </div>
       <label>
         Режим чтения
-        <select id="readingMode" onChange={props.onModeChange} autofocus>
+        <select id="readingMode" on:change={props.onModeChange} autofocus>
           <option value="page">Страница</option>
           <option value="width">По ширине</option>
           <option value="panels">По кадрам</option>
         </select>
-        <svg class="i" aria-hidden="true">
-          <use href="#chevron" />
-        </svg>
+        <svg:svg class="i" aria-hidden="true">
+          <svg:use href="#chevron" />
+        </svg:svg>
       </label>
       <label>
         Переход между кадрами
-        <select id="readingMotion" onChange={props.onMotionChange} aria-describedby="motionHint">
+        <select id="readingMotion" on:change={props.onMotionChange} aria-describedby="motionHint">
           <option value="instant" selected>
             Без анимации
           </option>
           <option value="cinematic">Растворение</option>
           <option value="smooth">Плавный сдвиг</option>
         </select>
-        <svg class="i" aria-hidden="true">
-          <use href="#chevron" />
-        </svg>
+        <svg:svg class="i" aria-hidden="true">
+          <svg:use href="#chevron" />
+        </svg:svg>
       </label>
       <div id="motionHint">
         <p class="shift">
@@ -53,14 +53,14 @@ function ReaderSettings(props: ReaderSettingsProps) {
       </div>
       <label class="dialogueOption">
         Умное приближение диалогов
-        <input id="smartDialogues" onChange={props.onDialoguesChange} type="checkbox" checked />
+        <input id="smartDialogues" on:change={props.onDialoguesChange} type="checkbox" checked />
       </label>
       <div id="dialogueOptions">
         <label class="dialogueOption">
           Плавное движение между репликами
           <input
             id="dialogueMotion"
-            onChange={props.onDialogueMotionChange}
+            on:change={props.onDialogueMotionChange}
             type="checkbox"
             aria-describedby="dialogueMotionHint"
             checked
@@ -77,5 +77,5 @@ function ReaderSettings(props: ReaderSettingsProps) {
 // Читалка восстанавливает значения полей и использует их при каждом переходе.
 // Монтируем один раз, чтобы при открытии диалога сохранялись выбор и прокрутка.
 export function mountReaderSettings(dialog: HTMLDialogElement, props: ReaderSettingsProps) {
-  render(<ReaderSettings {...props} />, dialog);
+  dialog.append(<ReaderSettings {...props} />);
 }

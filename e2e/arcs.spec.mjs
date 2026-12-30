@@ -323,3 +323,23 @@ test('Арка из одного выпуска показывает прочи�
   await expect(image).toHaveJSProperty('naturalWidth', 320);
   await expect(image).toHaveAttribute('alt', title + ' · Страница 2');
 });
+
+test(
+  'При фоновом обновлении арки сохраняются фокус и кнопка выбора издания',
+  {
+    annotation: { type: 'imported-arcs' },
+  },
+  async ({ page }) => {
+    const shelf = page.locator('#shelf');
+    const nav = page.locator('#arcView');
+    await button(shelf, 'История').click();
+    const option = button(nav, 'UK 1990');
+    await option.focus();
+    await expect(option).toBeFocused();
+    const original = await option.elementHandle();
+    await page.evaluate(() => window.dispatchEvent(new Event('panel:arcs')));
+    await expect(option).toBeFocused();
+    expect(await original.evaluate((node) => node === document.activeElement)).toBe(true);
+    await original.dispose();
+  },
+);

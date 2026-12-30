@@ -1,19 +1,20 @@
-import { useState } from 'preact/hooks';
+import * as jsx from '@reatom/jsx';
+import { atom, bind } from '@reatom/core';
 
 export function Icon({ id, className = '' }: { id: string; className?: string }) {
   return (
-    <svg class={className ? 'i ' + className : 'i'} aria-hidden="true">
-      <use href={'#' + id} />
-    </svg>
+    <svg:svg class={className ? 'i ' + className : 'i'} aria-hidden="true">
+      <svg:use href={'#' + id} />
+    </svg:svg>
   );
 }
 
 export function CloseButton({ onClose }: { onClose: () => void }) {
   return (
-    <button class="close" aria-label="Закрыть" onClick={onClose}>
-      <svg class="i">
-        <use href="#cross" />
-      </svg>
+    <button class="close" aria-label="Закрыть" on:click={onClose}>
+      <svg:svg class="i">
+        <svg:use href="#cross" />
+      </svg:svg>
     </button>
   );
 }
@@ -31,21 +32,23 @@ export function DownloadButton({
   action?: DownloadAction;
   compact?: boolean;
 }) {
-  const [, refresh] = useState(0);
-  if (!action) return null;
-  const { completed, title, label, text } = action.status();
+  if (!action) return <></>;
+  const status = atom(action.status(), 'downloadButton.status');
   return (
     <button
-      ref={(button) => {
-        if (button) action.register(button, () => refresh((version) => version + 1));
-      }}
-      class={(compact ? '' : 'action ') + 'getCopy' + (completed ? ' saved' : '')}
-      title={title}
-      aria-label={label}
-      onClick={action.onClick}
+      ref={(button) =>
+        action.register(
+          button,
+          bind(() => status.set(action.status())),
+        )
+      }
+      class={() => (compact ? '' : 'action ') + 'getCopy' + (status().completed ? ' saved' : '')}
+      title={() => status().title}
+      aria-label={() => status().label}
+      on:click={action.onClick}
     >
-      <Icon id={completed ? 'done' : 'getIcon'} />
-      {!compact && text}
+      {() => <Icon id={status().completed ? 'done' : 'getIcon'} />}
+      {!compact && (() => status().text)}
     </button>
   );
 }

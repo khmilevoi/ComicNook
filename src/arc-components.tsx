@@ -1,6 +1,8 @@
-import { Fragment } from 'preact';
+import * as jsx from '@reatom/jsx';
+import { computed } from '@reatom/core';
 import { Icon } from './book-controls';
-import { Cover, type CoverModel } from './cover';
+import { shelfCover } from './book-card';
+import type { CoverModel } from './cover';
 
 interface Progress {
   max: number;
@@ -24,7 +26,7 @@ export interface Track {
   next?: { title: string; onStart: () => void };
 }
 
-interface Card {
+export interface Card {
   id: string;
   title: string;
   caption?: string;
@@ -76,59 +78,54 @@ export function ArcProgress({ progress }: { progress: Progress | null }) {
   );
 }
 
-export function ActiveArcs({ tracks }: { tracks: Track[] }) {
-  if (!tracks.length) return null;
+export function ArcTrack({ track }: { track: () => Track }) {
+  const hasNext = computed(() => !!track().next, 'library.track.hasNext');
   return (
-    <>
-      <h2>Активные арки</h2>
-      <div class="arcTracks">
-        {tracks.map((track) => (
-          <div key={track.id} class="arcTrack">
-            <button class="arcResume" onClick={track.onResume} disabled={track.done}>
-              <Cover model={track.cover} />
-              <span class="arcInfo">
-                <strong>{track.title}</strong>
-                <span>{track.subtitle}</span>
-                <ArcProgress progress={track.progress} />
-              </span>
-            </button>
-            <button
-              class="arcSettings"
-              aria-haspopup="dialog"
-              aria-label={'Настройки арки «' + track.title + '»'}
-              onClick={track.onSettings}
-            >
-              <span>{track.mode}</span>
-              <Icon id="dots" />
-            </button>
-            {track.next && (
-              <button class="arcNext" onClick={track.next.onStart}>
-                {'Дальше · ' + track.next.title}
-                <Icon id="next" />
-              </button>
-            )}
-          </div>
-        ))}
-      </div>
-    </>
+    <div class="arcTrack">
+      <button class="arcResume" on:click={() => track().onResume()} disabled={() => track().done}>
+        {shelfCover(track)}
+        <span class="arcInfo">
+          <strong>{() => track().title}</strong>
+          <span>{() => track().subtitle}</span>
+          {() => <ArcProgress progress={track().progress} />}
+        </span>
+      </button>
+      <button
+        class="arcSettings"
+        aria-haspopup="dialog"
+        aria-label={() => 'Настройки арки «' + track().title + '»'}
+        on:click={() => track().onSettings()}
+      >
+        <span>{() => track().mode}</span>
+        <Icon id="dots" />
+      </button>
+      {() =>
+        hasNext() && (
+          <button class="arcNext" on:click={() => track().next?.onStart()}>
+            {() => 'Дальше · ' + track().next?.title}
+            <Icon id="next" />
+          </button>
+        )
+      }
+    </div>
   );
 }
 
-function ArcCard({ card }: { card: Card }) {
+export function ArcCard({ card }: { card: () => Card }) {
   return (
     <article class="arcCard">
       <button
         class="book"
-        data-arc={card.id}
-        aria-label={card.title}
-        aria-description={card.progress?.caption || ''}
-        onClick={card.onOpen}
+        data-arc={card().id}
+        aria-label={() => card().title}
+        aria-description={() => card().progress?.caption || ''}
+        on:click={() => card().onOpen()}
       >
-        <Cover model={card.cover} />
+        {shelfCover(card)}
         <span class="caption">
-          <h3>{card.title}</h3>
-          {card.caption && <small class="arcFormat">{card.caption}</small>}
-          <ArcProgress progress={card.progress} />
+          <h3>{() => card().title}</h3>
+          {() => card().caption && <small class="arcFormat">{card().caption}</small>}
+          {() => <ArcProgress progress={card().progress} />}
         </span>
         <Icon id="next" />
       </button>
@@ -136,98 +133,112 @@ function ArcCard({ card }: { card: Card }) {
   );
 }
 
-export function ArcCards({ folders, related }: Cards) {
-  return (
-    <>
-      {folders.map((card) => (
-        <ArcCard key={card.id} card={card} />
-      ))}
-      {related.length > 0 && <h3 class="arcDivider">Читать отдельно</h3>}
-      {related.map((card) => (
-        <ArcCard key={card.id} card={card} />
-      ))}
-    </>
-  );
-}
-
-function Editions({ picker, copies = false }: { picker: EditionPicker; copies?: boolean }) {
+function Editions({ picker, copies = false }: { picker: () => EditionPicker; copies?: boolean }) {
   return (
     <div class={copies ? 'arcEditions arcCopies' : 'arcEditions'}>
-      <strong>{picker.title}</strong>
+      <strong>{() => picker().title}</strong>
       <div class="arcModes" role="group" aria-label="Издание">
-        {picker.options.map(({ id, label, selected, onSelect }) => (
+        {picker().options.map((option, index) => (
           <button
-            key={id}
-            aria-pressed={selected}
-            data-copy={copies ? id : undefined}
-            onClick={onSelect}
+            aria-pressed={option.selected}
+            data-copy={copies ? option.id : undefined}
+            on:click={() => picker().options[index].onSelect()}
           >
-            {label}
+            {() => picker().options[index].label}
           </button>
         ))}
       </div>
-      {picker.note && <p class="arcEditionNote">{picker.note}</p>}
-      {picker.otherTitle && (
-        <p class="arcEditionNotice">
-          {'Сейчас активна арка «' +
-            picker.otherTitle +
-            '». При запуске этого издания прежняя очередь остановится, закладка сохранится.'}
-        </p>
-      )}
+      {() => picker().note && <p class="arcEditionNote">{picker().note}</p>}
+      {() =>
+        picker().otherTitle && (
+          <p class="arcEditionNotice">
+            {'Сейчас активна арка «' +
+              picker().otherTitle +
+              '». При запуске этого издания прежняя очередь остановится, закладка сохранится.'}
+          </p>
+        )
+      }
     </div>
   );
 }
 
-export function ArcHeader({ header }: { header: Header | null }) {
-  if (!header) return null;
-  const { path, title, active, progress, onResume, onSettings, editions, copies, flat, onMode } =
-    header;
+// Выбранное издание должно быть отмечено уже при возврате из show():
+// обработчик выбора сразу переводит на него фокус.
+function samePicker(previous?: EditionPicker, next?: EditionPicker) {
+  if (!previous || !next) return previous === next;
+  return (
+    previous.options.length === next.options.length &&
+    previous.options.every(({ id, selected }, index) => {
+      const option = next.options[index];
+      return id === option.id && selected === option.selected;
+    })
+  );
+}
+
+export function sameControls(previous: Header, next: Header) {
+  return (
+    previous.path.length === next.path.length &&
+    previous.path.every(({ id }, index) => id === next.path[index].id) &&
+    !!previous.onMode === !!next.onMode &&
+    samePicker(previous.editions, next.editions) &&
+    previous.copies.length === next.copies.length &&
+    previous.copies.every((picker, index) => samePicker(picker, next.copies[index]))
+  );
+}
+
+export function ArcHeader({ header }: { header: () => Header }) {
+  const { path, editions, copies, onMode } = header();
+  const canResume = computed(() => !!header().onResume, 'library.arc.canResume');
   return (
     <>
       <nav class="arcPath" aria-label="Путь к арке">
-        <button class="arcBack" onClick={path.at(-1)!.onBack}>
+        <button class="arcBack" on:click={() => header().path.at(-1)!.onBack()}>
           <Icon id="next" />
           Назад
         </button>
-        {path.map((ancestor, i) => (
-          <Fragment key={ancestor.id}>
-            <button onClick={ancestor.onBack}>{ancestor.title}</button>
+        {path.map((_, i) => (
+          <>
+            <button on:click={() => header().path[i].onBack()}>
+              {() => header().path[i].title}
+            </button>
             {i < path.length - 1 && <Icon id="next" />}
-          </Fragment>
+          </>
         ))}
       </nav>
       <div class="arcHeading">
         <div class="arcDetail">
-          <h2 tabIndex={-1}>{title}</h2>
-          <ArcProgress progress={progress} />
+          <h2 tabindex={-1}>{() => header().title}</h2>
+          {() => <ArcProgress progress={header().progress} />}
         </div>
         <div class="arcActions">
-          {onResume && (
-            <button class="arcStart" onClick={onResume}>
-              <Icon id="pages" />
-              Продолжить
-            </button>
-          )}
+          {() =>
+            canResume() && (
+              <button class="arcStart" on:click={() => header().onResume?.()}>
+                <Icon id="pages" />
+                Продолжить
+              </button>
+            )
+          }
           <button
-            class={active ? 'arcManage' : 'arcStart'}
+            class={() => (header().active ? 'arcManage' : 'arcStart')}
             aria-haspopup="dialog"
-            onClick={onSettings}
+            on:click={() => header().onSettings()}
           >
-            <Icon id={active ? 'dots' : 'pages'} />
-            {active ? 'Настройки арки' : 'Начать арку'}
+            {() => <Icon id={header().active ? 'dots' : 'pages'} />}
+            {() => (header().active ? 'Настройки арки' : 'Начать арку')}
           </button>
         </div>
       </div>
-      {editions && <Editions picker={editions} />}
-      {copies.map((picker) => (
-        <Editions key={picker.options[0].id} picker={picker} copies />
+      {editions && <Editions picker={() => header().editions!} />}
+      {copies.map((_, index) => (
+        <Editions picker={() => header().copies[index]} copies />
       ))}
       {onMode && (
         <div class="arcModes" role="group" aria-label="Показать выпуски">
-          <button aria-pressed={!flat} onClick={() => onMode(false)}>
+          <button aria-pressed={() => !header().flat} on:click={() => header().onMode?.(false)}>
             Под-арки
           </button>
-          <button aria-pressed={flat} onClick={() => onMode(true)}>
+          <button aria-pressed={() => header().flat} on:click={() => header().onMode?.(true)}>
             Все подряд
           </button>
         </div>

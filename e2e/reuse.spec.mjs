@@ -140,6 +140,15 @@ test('Сохранённые и точные страницы остаются �
   await expect(sheet.locator('dd')).toHaveText(['1 стр.', '1 стр.', '2 стр.']);
   await expect(sheet.locator('#planNote')).toContainText('Точные копии останутся общими.');
   await snapshot(sheet, 'exact-only');
+  await use.focus();
+  await page.keyboard.press('Space');
+  await expect(use).toBeChecked();
+  await expect(sheet.locator('#planNeeded dd')).toHaveText('1 стр.');
+  await expect(use).toBeFocused();
+  await page.keyboard.press('Space');
+  await expect(use).not.toBeChecked();
+  await expect(sheet.locator('#planNeeded dd')).toHaveText('2 стр.');
+  await expect(use).toBeFocused();
   await button(sheet, 'Скачать недостающие').click();
   await completed([3, 4], false, 1);
 });
@@ -213,7 +222,9 @@ test('Пересечение выпусков без подходящих стр
   const { seed, open, completed } = await prepare({ page, context, origin }, target, source);
   await seed(source, 74, 74);
   const sheet = await open();
-  await expect(page.locator('#downloadList small')).toContainText('Orbit и Polaris · Том 1 · Скачано');
+  await expect(page.locator('#downloadList small')).toContainText(
+    'Orbit и Polaris · Том 1 · Скачано',
+  );
   await expect(sheet.locator('#planVisual')).toBeHidden();
   await expect(sheet.locator('dl > div:visible')).toHaveCount(1);
   await expect(sheet.locator('#planNeeded dd')).toHaveText('27 стр.');

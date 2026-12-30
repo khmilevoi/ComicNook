@@ -171,10 +171,11 @@ test('Jev accepts only existing physical catalog pages on the same origin',async
     if (process.platform!=='win32' || error.code!=='EPERM') throw error;
     // В изолированной Windows нельзя создавать junction. Проверяем на
     // реальном каталоге-ссылке pnpm, не меняя содержимое зависимостей.
-    const root=require.resolve.paths('preact').find(path=>
-      lstatSync(join(path,'preact'),{throwIfNoEntry:false})?.isSymbolicLink());
-    assert.ok(root && statSync(join(root,'preact')).isDirectory());
-    await assert.rejects(createJev.source(root,'preact',1), /Jev unavailable/);
+    const dependency='typescript';
+    const root=require.resolve.paths(dependency).find(path=>
+      lstatSync(join(path,dependency),{throwIfNoEntry:false})?.isSymbolicLink());
+    assert.ok(root && statSync(join(root,dependency)).isDirectory());
+    await assert.rejects(createJev.source(root,dependency,1), /Jev unavailable/);
     // Тот же запрет на не-каталог проверяем и через HTTP.
     writeFileSync(book,'not a directory');
   }

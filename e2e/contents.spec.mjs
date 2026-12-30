@@ -88,14 +88,17 @@ test('Смена тома и возврат из действий к выбра�
   const dialog = page.locator('#contents');
   const picker = dialog.locator('#volumePicker');
   await button(dialog.locator('#chapterFilters'), 'Другие').click();
+  await picker.focus();
   await picker.selectOption('orbit-vol-1');
   await expect(dialog).toHaveAccessibleName('Орбита');
+  await expect(picker).toBeFocused();
   await expect(picker).toHaveValue('orbit-vol-1');
   await expect(dialog.locator('#chapterCount')).toHaveText('12 глав');
   await expect(dialog.locator('#copies, #chapterFilters')).toHaveText(['', '']);
   await expect(dialog).toHaveJSProperty('scrollTop', 0);
   await picker.selectOption('comet-alt');
   await expect(dialog.locator('#chapterCount')).toHaveText('5 глав');
+  await expect(picker).toBeFocused();
   await expect(dialog.locator('#chapterFilters [aria-pressed=true]')).toHaveText('Все');
   await picker.selectOption('orbit-vol-1');
   await button(dialog, 'Действия · Orbit #12').click();

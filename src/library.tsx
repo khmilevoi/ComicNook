@@ -1,15 +1,19 @@
-import { Fragment, render, type ContainerNode } from 'preact';
-import { useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
+import * as jsx from '@reatom/jsx';
+import { action, atom, batch, bind, computed, type Atom } from '@reatom/core';
 import {
-  ActiveArcs,
-  ArcCards,
+  ArcCard,
   ArcHeader,
+  ArcTrack,
+  sameControls,
+  type Card,
   type Cards,
   type Header,
   type Track,
 } from './arc-components';
 import { BookCard, type BookCardProps } from './book-card';
 import { Icon } from './book-controls';
+import { keyedRows } from './library-rows';
+import { mountPanel } from './mount-panel';
 
 export const orders = {
   default: 'По порядку',
@@ -70,38 +74,56 @@ interface Downloads {
   open: () => void;
 }
 
-interface LibraryProps {
-  model: LibraryModel | null;
-  revision: number;
-  actions: LibraryActions;
-  hasLocal: boolean;
-  warning: string;
-  sync?: SyncState;
-  downloads?: Downloads;
+function libraryState(actions: LibraryActions) {
+  return {
+    actions,
+    model: atom<LibraryModel | null>(null, 'library.model'),
+    hasLocal: atom(false, 'library.hasLocal'),
+    warning: atom('', 'library.warning'),
+    sync: atom<SyncState | undefined>(undefined, 'library.sync'),
+    downloads: atom<Downloads | undefined>(undefined, 'library.downloads'),
+  };
 }
+
+type LibraryState = ReturnType<typeof libraryState>;
 
 function Brand() {
   return (
-    <svg class="brand" role="img" aria-label="Panel" viewBox="0 0 188 57">
-      <path
+    <svg:svg class="brand" role="img" aria-label="Panel" viewBox="0 0 188 57">
+      <svg:path
         fill="currentColor"
         d="M0 43 16 11 51 1 35 33ZM5 50 8 44 37 36 50 10 57 8 41 40ZM11 57 14 51 43 43 56 17 63 15 47 47Z"
       />
-      <g fill="#fff" fill-rule="evenodd" transform="translate(74 9) skewX(-15)">
-        <path d="M0 0H15Q22 0 22 7V16Q22 24 14 24H9V39H0ZM9 7V17H11Q13 17 13 15V9Q13 7 11 7Z" />
-        <path d="M18 39 25 0H39L42 39H32.5L32.3 32H28L27 39ZM29 25H32L31.5 8Z" />
-        <path d="M44 39V0H53L59 19V0H67V39H58L52 20V39Z M70 0H89V8H79V15H87V23H79V31H89V39H70Z M92 0H101V31H111V39H92Z" />
-      </g>
-    </svg>
+      <svg:g fill="#fff" fill-rule="evenodd" transform="translate(74 9) skewX(-15)">
+        <svg:path d="M0 0H15Q22 0 22 7V16Q22 24 14 24H9V39H0ZM9 7V17H11Q13 17 13 15V9Q13 7 11 7Z" />
+        <svg:path d="M18 39 25 0H39L42 39H32.5L32.3 32H28L27 39ZM29 25H32L31.5 8Z" />
+        <svg:path d="M44 39V0H53L59 19V0H67V39H58L52 20V39Z M70 0H89V8H79V15H87V23H79V31H89V39H70Z M92 0H101V31H111V39H92Z" />
+      </svg:g>
+    </svg:svg>
   );
 }
 
-function LibraryHeader({ model, actions, downloads }: LibraryProps) {
-  const [open, setOpen] = useState(false);
-  const input = useRef<HTMLInputElement>(null);
-  useLayoutEffect(() => {
-    if (open) input.current?.focus();
-  }, [open]);
+function LibraryHeader({ model, actions, downloads }: LibraryState) {
+  const open = atom(false, 'library.searchOpen');
+  const input = (
+    <input
+      id="query"
+      type="text"
+      inputmode="search"
+      autocomplete="off"
+      placeholder={() =>
+        !model()
+          ? 'Поиск по библиотеке'
+          : model()?.local
+            ? 'Поиск по названию или номеру'
+            : 'Поиск по аркам и выпускам'
+      }
+      aria-label="Поиск по библиотеке"
+      value={() => model()?.query ?? ''}
+      on:input={(event) => actions.onSearch(event.currentTarget.value)}
+    />
+  );
+  const showDownloads = () => downloads()?.open();
   return (
     <>
       <header>
@@ -109,60 +131,45 @@ function LibraryHeader({ model, actions, downloads }: LibraryProps) {
           <Brand />
           <button
             id="openDownloads"
-            class={downloads?.busy ? 'busy' : undefined}
+            attr:class={() => (downloads()?.busy ? 'busy' : undefined)}
             aria-label="Загрузки"
             aria-haspopup="dialog"
             title="Загрузки"
-            hidden={!downloads}
-            onClick={downloads?.open}
+            hidden={() => !downloads()}
+            on:click={showDownloads}
           >
             <Icon id="getIcon" />
-            <span>{downloads?.label ?? 'Загрузки'}</span>
+            <span>{() => downloads()?.label ?? 'Загрузки'}</span>
           </button>
           <button
             id="find"
             class="iconBtn"
             aria-expanded={open}
             aria-label="Поиск"
-            onClick={() => {
-              setOpen(!open);
-              if (open) actions.onSearch('');
+            on:click={() => {
+              open.set(!open());
+              if (open()) queueMicrotask(() => input.focus());
+              else actions.onSearch('');
             }}
           >
             <Icon id="search" />
           </button>
-          <div class={open ? 'searchbox open' : 'searchbox'} role="search">
+          <div class={() => (open() ? 'searchbox open' : 'searchbox')} role="search">
             <Icon id="search" />
-            <input
-              id="query"
-              ref={input}
-              type="text"
-              inputMode="search"
-              autoComplete="off"
-              placeholder={
-                !model
-                  ? 'Поиск по библиотеке'
-                  : model.local
-                    ? 'Поиск по названию или номеру'
-                    : 'Поиск по аркам и выпускам'
-              }
-              aria-label="Поиск по библиотеке"
-              value={model?.query ?? ''}
-              onInput={(event) => actions.onSearch(event.currentTarget.value)}
-            />
+            {input}
             <button
               id="clear"
-              hidden={!model?.query}
+              hidden={() => !model()?.query}
               aria-label="Очистить поиск"
-              onClick={() => {
+              on:click={() => {
                 actions.onSearch('');
-                input.current?.focus();
+                input.focus();
               }}
             >
               <Icon id="cross" />
             </button>
           </div>
-          <button class="primary" id="add" aria-label="Добавить" onClick={actions.onAdd}>
+          <button class="primary" id="add" aria-label="Добавить" on:click={actions.onAdd}>
             <Icon id="plus" />
             <span>Добавить</span>
           </button>
@@ -170,53 +177,64 @@ function LibraryHeader({ model, actions, downloads }: LibraryProps) {
       </header>
       <button
         id="networkNote"
-        hidden={!downloads?.offline}
+        hidden={() => !downloads()?.offline}
         aria-haspopup="dialog"
-        onClick={downloads?.open}
+        on:click={showDownloads}
       >
         <Icon id="disconnected" />
-        <span>{downloads && 'Нет связи с платой · Загрузки'}</span>
+        <span>{() => downloads() && 'Нет связи с платой · Загрузки'}</span>
         <Icon id="next" />
       </button>
     </>
   );
 }
 
-function Tools({ model, actions, sync, revision }: LibraryProps) {
-  const group = model?.group ?? 'all';
-  const view = model?.view ?? 'grid';
-  const all =
-    model?.local && model.mode === 'volumes'
-      ? 'Все тома'
-      : model?.cards
-        ? model.header
-          ? 'Все ветки'
-          : 'Все арки'
-        : 'Все выпуски';
-  const [symbol, message] = sync ? syncLabels[sync] : ['reconcile', undefined];
-  return (
+function libraryTools({ model, actions, sync }: LibraryState) {
+  const group = () => model()?.group ?? 'all';
+  const view = () => model()?.view ?? 'grid';
+  const status = computed(() => {
+    const state = sync();
+    return state ? syncLabels[state] : (['reconcile', undefined] as const);
+  }, 'library.syncStatus');
+
+  function show(shelf: LibraryModel) {
+    const label =
+      shelf.local && shelf.mode === 'volumes'
+        ? 'Все тома'
+        : shelf.cards
+          ? shelf.header
+            ? 'Все ветки'
+            : 'Все арки'
+          : 'Все выпуски';
+    // При смене полки Chromium перерисовывает скругления вместе с текстовым узлом.
+    all.replaceChildren(document.createTextNode(label));
+  }
+
+  const all = (
+    <button
+      data-filter="all"
+      aria-pressed={() => group() === 'all'}
+      on:click={() => actions.onFilter('all')}
+    >
+      Все выпуски
+    </button>
+  );
+  const content = (
     <div class="tools">
       <div class="group" aria-label="Фильтры" role="group">
-        <button
-          data-filter="all"
-          aria-pressed={group === 'all'}
-          onClick={() => actions.onFilter('all')}
-        >
-          {/* При полной смене полки обновляем текст, чтобы Chromium по-прежнему перерисовывал скругления фильтров. */}
-          <Fragment key={revision}>{all}</Fragment>
-        </button>
+        {all}
         <button
           data-filter="fav"
-          aria-pressed={group === 'fav'}
-          onClick={() => actions.onFilter('fav')}
+          aria-pressed={() => group() === 'fav'}
+          on:click={() => actions.onFilter('fav')}
         >
           <Icon id="heart" />
           Избранное
         </button>
         <button
           data-filter="read"
-          aria-pressed={group === 'read'}
-          onClick={() => actions.onFilter('read')}
+          aria-pressed={() => group() === 'read'}
+          on:click={() => actions.onFilter('read')}
         >
           <Icon id="done" />
           Прочитано
@@ -224,104 +242,112 @@ function Tools({ model, actions, sync, revision }: LibraryProps) {
       </div>
       <button
         id="syncNow"
-        hidden={!model?.canSync}
+        hidden={() => !model()?.canSync}
         type="button"
-        data-state={sync}
-        title={message}
-        aria-label={message ? message + '. Синхронизировать сейчас' : 'Синхронизировать прогресс'}
-        onClick={actions.onSync}
+        attr:data-state={sync}
+        attr:title={() => status()[1]}
+        aria-label={() =>
+          status()[1] ? status()[1] + '. Синхронизировать сейчас' : 'Синхронизировать прогресс'
+        }
+        on:click={actions.onSync}
       >
-        <Icon id={symbol} />
+        {() => <Icon id={status()[0]} />}
       </button>
       <label class="order">
         <Icon id="sort" />
-        <span id="orderText">{model && orders[model.order]}</span>
-        <svg class="i arrow">
-          <use href="#chevron" />
-        </svg>
+        <span id="orderText">
+          {() => {
+            const shelf = model();
+            return shelf && orders[shelf.order];
+          }}
+        </span>
+        <svg:svg class="i arrow">
+          <svg:use href="#chevron" />
+        </svg:svg>
         <select
           id="order"
           aria-label="Сортировка"
-          value={model?.order ?? 'default'}
-          onChange={(event) => actions.onOrder(event.currentTarget.value as keyof typeof orders)}
+          value={() => model()?.order ?? 'default'}
+          on:change={(event) => actions.onOrder(event.currentTarget.value as keyof typeof orders)}
         >
           {Object.entries(orders).map(([id, title]) => (
-            <option key={id} value={id}>
-              {title}
-            </option>
+            <option value={id}>{title}</option>
           ))}
         </select>
       </label>
       <div class="views" role="group" aria-label="Вид библиотеки">
         <button
           data-view="grid"
-          aria-pressed={view === 'grid'}
+          aria-pressed={() => view() === 'grid'}
           aria-label="Сетка"
-          onClick={() => actions.onView('grid')}
+          on:click={() => actions.onView('grid')}
         >
           <Icon id="tiles" />
         </button>
         <button
           data-view="list"
-          aria-pressed={view === 'list'}
+          aria-pressed={() => view() === 'list'}
           aria-label="Список"
-          onClick={() => actions.onView('list')}
+          on:click={() => actions.onView('list')}
         >
           <Icon id="lines" />
         </button>
       </div>
     </div>
   );
+  return { content, show };
 }
 
-function Navigation({ model, actions, hasLocal }: LibraryProps) {
-  const mode = model?.mode ?? 'volumes';
+function Navigation({ model, actions, hasLocal }: LibraryState) {
+  const mode = () => model()?.mode ?? 'volumes';
   return (
     <div class="shelfNav">
       <div class="series" role="group" aria-label="Коллекции">
-        {hasLocal && (
-          <button
-            data-series="@local"
-            aria-pressed={model?.local}
-            onClick={() => actions.onCollection(true)}
-          >
-            <Icon id="pages" />
-            На плате
-          </button>
-        )}
+        {() =>
+          hasLocal() && (
+            <button
+              data-series="@local"
+              aria-pressed={() => model()?.local}
+              on:click={() => actions.onCollection(true)}
+            >
+              <Icon id="pages" />
+              На плате
+            </button>
+          )
+        }
         <button
           data-series=""
-          aria-pressed={model ? !model.local : undefined}
-          onClick={() => actions.onCollection(false)}
+          aria-pressed={() => (model() ? !model()?.local : undefined)}
+          on:click={() => actions.onCollection(false)}
         >
           <Icon id="bolt" />
           Арки
         </button>
       </div>
-      <div id="localShelf" hidden={!model?.local}>
+      <div id="localShelf" hidden={() => !model()?.local}>
         <div class="modes" role="group" aria-label="Содержимое полки">
           <button
             data-mode="volumes"
-            aria-pressed={mode === 'volumes'}
+            aria-pressed={() => mode() === 'volumes'}
             aria-controls="shelf"
-            onClick={() => actions.onMode('volumes')}
+            on:click={() => actions.onMode('volumes')}
           >
-            Тома <span>{model?.volumes}</span>
+            Тома <span>{() => model()?.volumes}</span>
           </button>
           <button
             data-mode="issues"
-            aria-pressed={mode === 'issues'}
+            aria-pressed={() => mode() === 'issues'}
             aria-controls="shelf"
-            onClick={() => actions.onMode('issues')}
+            on:click={() => actions.onMode('issues')}
           >
-            Выпуски <span>{model?.issues}</span>
+            Выпуски <span>{() => model()?.issues}</span>
           </button>
         </div>
         <button
           id="savedOnly"
-          aria-pressed={model?.savedOnly ?? false}
+          aria-pressed={() => model()?.savedOnly ?? false}
           aria-controls="shelf"
-          onClick={actions.onSaved}
+          on:click={actions.onSaved}
         >
           <Icon id="getIcon" />
           Скачано
@@ -363,124 +389,169 @@ function emptyMessage(model: LibraryModel) {
   return { title, hint, action };
 }
 
-function Shelf({ model, actions }: Pick<LibraryProps, 'model' | 'actions'>) {
-  const { resume, active = [], header = null, cards, books = [] } = model ?? {};
-  const size = cards ? cards.folders.length + cards.related.length : books.length;
-  const empty = model && !size ? emptyMessage(model) : null;
-  const label = model?.local && model.mode === 'volumes' ? 'Тома' : cards ? 'Арки' : 'Выпуски';
-  return (
+type ShelfItem = BookCardProps | Card | 'divider';
+
+function shelfKey(item: ShelfItem) {
+  if (item === 'divider') return item;
+  if (!('label' in item)) return 'arc:' + item.id;
+  return ['book', !!item.onOpen, item.id].join(':');
+}
+
+function shelfView({ model, actions }: LibraryState) {
+  const resume = computed(() => model()?.resume, 'library.resume');
+  const empty = computed(() => {
+    const shelf = model();
+    if (!shelf) return null;
+    const { cards, books } = shelf;
+    const size = cards ? cards.folders.length + cards.related.length : books.length;
+    return size ? null : emptyMessage(shelf);
+  }, 'library.empty');
+
+  const tracks = <div class="arcTracks" />;
+  const activeArcs = <section id="activeArcs" aria-label="Активные арки" hidden />;
+  const arcView = <div id="arcView" hidden />;
+  let currentHeader: Atom<Header> | undefined;
+  const shelf = (
+    <section
+      id="shelf"
+      aria-label={() => {
+        const current = model();
+        return current?.local && current.mode === 'volumes'
+          ? 'Тома'
+          : current?.cards
+            ? 'Арки'
+            : 'Выпуски';
+      }}
+      hidden={() => !!empty()}
+    />
+  );
+  const showTracks = keyedRows<Track>(tracks, 'library.track', (current) => (
+    <ArcTrack track={current} />
+  ));
+  const showRows = keyedRows<ShelfItem>(shelf, 'library.row', (current) => {
+    const item = current();
+    if (item === 'divider') return <h3 class="arcDivider">Читать отдельно</h3>;
+    if ('label' in item) return <BookCard {...item} current={() => current() as BookCardProps} />;
+    return <ArcCard card={() => current() as Card} />;
+  });
+
+  function show({ active, header, cards, books, view }: LibraryModel) {
+    if (active.length && !tracks.isConnected) {
+      activeArcs.replaceChildren(<h2>Активные арки</h2>, tracks);
+    }
+    showTracks(active, (track) => track.id);
+    if (!active.length) activeArcs.replaceChildren();
+    activeArcs.toggleAttribute('hidden', !active.length);
+
+    arcView.toggleAttribute('hidden', !header);
+    if (!header) {
+      currentHeader = undefined;
+      arcView.replaceChildren();
+    } else if (currentHeader && sameControls(currentHeader(), header)) {
+      currentHeader.set(header);
+    } else {
+      currentHeader = atom(header, 'library.arcHeader');
+      arcView.replaceChildren(<ArcHeader header={currentHeader} />);
+    }
+
+    // Сразу задаём раскладку: она определяет размеры ленивых обложек
+    // при их вставке и положение карточек при возврате из арки.
+    if (view === 'list') shelf.classList.add('list');
+    else shelf.removeAttribute('class');
+
+    if (cards) {
+      const { folders, related } = cards;
+      showRows(related.length ? [...folders, 'divider', ...related] : folders, shelfKey);
+    } else {
+      showRows(books, shelfKey);
+    }
+  }
+
+  const content = (
     <>
-      <div class="resuming" hidden={!resume}>
-        <a id="resume" href={resume?.href} aria-label={resume?.label}>
-          <img alt="" src={resume?.cover} />
+      <div class="resuming" hidden={() => !resume()}>
+        <a id="resume" attr:href={() => resume()?.href} aria-label={() => resume()?.label}>
+          <img alt="" attr:src={() => resume()?.cover} />
           <div>
-            <strong>{resume?.title}</strong>
-            <span>{resume?.detail}</span>
+            <strong>{() => resume()?.title}</strong>
+            <span>{() => resume()?.detail}</span>
           </div>
           <Icon id="next" />
         </a>
       </div>
-      <section id="activeArcs" aria-label="Активные арки" hidden={!active.length}>
-        <ActiveArcs tracks={active} />
-      </section>
-      <div id="arcView" hidden={!header}>
-        <ArcHeader header={header} />
-      </div>
-      <section
-        id="shelf"
-        class={model?.view === 'list' ? 'list' : undefined}
-        aria-label={label}
-        hidden={!!empty}
-      >
-        {cards ? (
-          <ArcCards {...cards} />
-        ) : (
-          books.map((book) => <BookCard key={book.id} {...book} />)
-        )}
-      </section>
-      <section class="empty" hidden={!empty}>
+      {activeArcs}
+      {arcView}
+      {shelf}
+      <section class="empty" hidden={() => !empty()}>
         <Icon id="search" />
-        <h2>{empty?.title}</h2>
-        <p>{empty?.hint}</p>
-        <button class="secondary" onClick={actions.onReset}>
-          {empty?.action}
+        <h2>{() => empty()?.title}</h2>
+        <p>{() => empty()?.hint}</p>
+        <button class="secondary" on:click={actions.onReset}>
+          {() => empty()?.action}
         </button>
       </section>
     </>
   );
-}
-
-function Library(props: LibraryProps) {
-  const { model, actions, warning } = props;
-  // Смена процента загрузки или статуса синхронизации не затрагивает карточки.
-  const shelf = useMemo(() => <Shelf model={model} actions={actions} />, [model, actions]);
-  return (
-    <>
-      <LibraryHeader {...props} />
-      <main class="wrap">
-        <p id="storageNote" hidden={!warning} role="alert">
-          {warning}
-        </p>
-        <div class="title">
-          <h1>Моя библиотека</h1>
-          <span id="total" aria-live="polite">
-            {model?.total}
-          </span>
-        </div>
-        <Tools {...props} />
-        <Navigation {...props} />
-        {shelf}
-      </main>
-    </>
-  );
-}
-
-// Селекторы режима чтения требуют прямых детей body. Ограничиваем корень
-// узлами перед #reader, не отдавая Preact саму читалку и её диалоги.
-function before(anchor: Element): ContainerNode {
-  const parent: ContainerNode = anchor.parentNode!;
-  return {
-    nodeType: 1,
-    parentNode: parent,
-    firstChild: null,
-    childNodes: [],
-    insertBefore: (node, next) => parent.insertBefore(node, next ?? anchor),
-    appendChild: (node) => parent.insertBefore(node, anchor),
-    removeChild: (node) => parent.removeChild(node),
-  };
+  return { content, show };
 }
 
 export function mountLibrary(reader: Element, profile: Element, actions: LibraryActions) {
-  const root = before(reader);
-  const toast = before(profile);
-  const props: LibraryProps = { model: null, revision: 0, hasLocal: false, warning: '', actions };
-  function update(patch: Partial<LibraryProps>) {
-    Object.assign(props, patch);
-    render(<Library {...props} />, root);
-  }
-  function message(text: string, hidden: boolean) {
-    render(
-      <div role="status" id="toast" hidden={hidden}>
-        {text}
-      </div>,
-      toast,
-    );
-  }
-  update({});
-  message('', true);
+  const state = libraryState(actions);
+  const { model, warning, hasLocal, sync, downloads } = state;
+  const tools = libraryTools(state);
+  const shelf = shelfView(state);
+  const message = atom({ text: '', hidden: true }, 'library.toast');
+  const toast = (
+    <div role="status" id="toast" hidden={() => message().hidden}>
+      {() => message().text}
+    </div>
+  );
+
+  // Селекторы читалки требуют прямых детей body. Общий наблюдатель
+  // подключаем до вставки соседних элементов с подписками.
+  const main = document.createElement('main');
+  main.className = 'wrap';
+  reader.before(main);
+  mountPanel(
+    main,
+    <>
+      <p id="storageNote" hidden={() => !warning()} role="alert">
+        {warning}
+      </p>
+      <div class="title">
+        <h1>Моя библиотека</h1>
+        <span id="total" aria-live="polite">
+          {() => model()?.total}
+        </span>
+      </div>
+      {tools.content}
+      <Navigation {...state} />
+      {shelf.content}
+    </>,
+  );
+  main.before(<LibraryHeader {...state} />);
+  profile.before(toast);
+
   let timer: number;
   return {
-    show: (model: LibraryModel) => update({ model, revision: props.revision + 1 }),
-    enableLocal: () => update({ hasLocal: true }),
-    sync: (sync: SyncState) => update({ sync }),
-    downloads: (downloads: Downloads) => update({ downloads }),
-    storageWarning(warning: string) {
-      if (warning !== props.warning) update({ warning });
-    },
+    show: action((next: LibraryModel) => {
+      // Применяем видимость полки и состояние фильтров до вставки карточек.
+      // Иначе браузер рассчитывает раскладку обложек на ещё скрытой полке.
+      batch(() => model.set(next), true);
+      tools.show(next);
+      shelf.show(next);
+    }, 'library.show'),
+    enableLocal: () => hasLocal.set(true),
+    sync: sync.set,
+    downloads: downloads.set,
+    storageWarning: warning.set,
     notify(text: string) {
       clearTimeout(timer);
-      message(text, false);
-      timer = window.setTimeout(() => message(text, true), 2800);
+      message.set({ text, hidden: false });
+      timer = window.setTimeout(
+        bind(() => message.set({ text, hidden: true })),
+        2800,
+      );
     },
   };
 }

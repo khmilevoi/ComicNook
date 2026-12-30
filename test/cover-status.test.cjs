@@ -1,9 +1,15 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { component } = require('./component.cjs');
+const { component, jsx } = require('./component.cjs');
 const { scriptSource } = require('../tools/script-source.cjs');
 const { runInNewContext } = require('node:vm');
-const { BookCard } = component('book-card');
+const { BookCard } = component('book-card', { '@reatom/jsx': jsx });
+
+function coverMarks(link) {
+  const cover = link.children.props.children[0]();
+  const [, , marks] = cover.props.children;
+  return marks.map((render) => render()).filter(Boolean);
+}
 
 function renderCard(downloaded) {
   const view = BookCard({
@@ -15,19 +21,19 @@ function renderCard(downloaded) {
     onBoard: true,
     downloaded,
   });
-  const link = view.props.children[0];
-  const cover = link.props.children.props.children[0];
+  const link = view.props.children[0].props;
   const labels = [],
     icons = [];
-  for (const child of cover.props.children.filter(Boolean)) {
-    const tag = child.type(child.props);
+  for (const tag of coverMarks(link)) {
     assert.equal(tag.props.role, 'img');
     assert.equal(tag.props.title, tag.props['aria-label']);
     labels.push(tag.props['aria-label']);
     const icon = tag.props.children;
-    icons.push(icon.type(icon.props).props.children.props.href);
+    assert.equal(icon.type, 'svg:svg');
+    assert.equal(icon.props.children.type, 'svg:use');
+    icons.push(icon.props.children.props.href);
   }
-  return { labels, icons, description: link.props['aria-description'] };
+  return { labels, icons, description: link['aria-description']() };
 }
 
 test('download refreshes preserve the board icon and never duplicate the download icon', () => {
@@ -69,22 +75,21 @@ test('Карточка выпуска сохраняет диапазон, за�
   });
   const article = BookCard(bookCard(issue));
   assert.deepEqual(calls, [['volume', 16, 25]]);
-  assert.equal(article.props['data-first'], 16);
-  assert.equal(article.props['data-last'], 25);
-  assert.equal(article.props['data-source'], 'volume');
-  assert.equal(article.props['data-issue'], '123');
+  assert.equal(article.props['attr:data-first'](), 16);
+  assert.equal(article.props['attr:data-last'](), 25);
+  assert.equal(article.props['attr:data-source'](), 'volume');
+  assert.equal(article.props['attr:data-issue'](), '123');
   const link = article.props.children[0].props;
-  assert.equal(link.href, '#read/volume/16');
-  assert.equal(link['aria-description'], 'Скачано');
-  assert.equal(link['aria-label'], 'Читать Выпуск на плате · Читаю · Страница 4 из 10');
-  const cover = link.children.props.children[0];
-  const progress = cover.props.children.find(
+  assert.equal(link['attr:href'](), '#read/volume/16');
+  assert.equal(link['aria-description'](), 'Скачано');
+  assert.equal(link['aria-label'](), 'Читать Выпуск на плате · Читаю · Страница 4 из 10');
+  const progress = coverMarks(link).find(
     (child) => child?.props?.class === 'progress issueProgress',
   );
-  assert.equal(progress.props.children.props.style.width, '40%');
-  link.onClick({ preventDefault: () => calls.push('prevent') });
+  assert.equal(progress.props.children.props['style:width'], '40%');
+  link['on:click']({ preventDefault: () => calls.push('prevent') });
   assert.deepEqual(calls.slice(1), ['prevent', ['guide:branch', '123']]);
-  for (const key of ['ctrlKey', 'metaKey', 'altKey', 'shiftKey']) link.onClick({ [key]: true });
+  for (const key of ['ctrlKey', 'metaKey', 'altKey', 'shiftKey']) link['on:click']({ [key]: true });
   assert.deepEqual(calls.slice(3), Array(4).fill('persist'));
   issue.read = true;
   assert.equal(bookCard(issue).progress, undefined);

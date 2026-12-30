@@ -1,6 +1,7 @@
-import { render } from 'preact';
+import * as jsx from '@reatom/jsx';
 import { CloseButton, DownloadButton, Icon, type DownloadAction } from './book-controls';
 import { Cover, type CoverModel } from './cover';
+import { mountPanel } from './mount-panel';
 
 interface Edition {
   label: string;
@@ -30,24 +31,23 @@ interface ActionsProps {
 }
 
 function VolumeButton({ volume }: Pick<Edition, 'volume'>) {
+  if (!volume) return null;
   return (
-    volume && (
-      <button class="action inVolume" onClick={volume.onOpen}>
-        <Icon id="lines" />
-        <span>
-          Оглавление<small>{volume.title}</small>
-        </span>
-        <Icon id="next" />
-      </button>
-    )
+    <button class="action inVolume" on:click={volume.onOpen}>
+      <Icon id="lines" />
+      <span>
+        Оглавление<small>{volume.title}</small>
+      </span>
+      <Icon id="next" />
+    </button>
   );
 }
 
 function Choices({ choices, onClose }: Pick<ActionsProps, 'choices' | 'onClose'>) {
-  if (!choices) return null;
+  if (!choices) return <></>;
   const { main, download, others, web, onRead } = choices;
   const link = (edition: Edition) => (
-    <a class="action localChoice" href={edition.href} onClick={onRead}>
+    <a class="action localChoice" href={edition.href} on:click={onRead}>
       <Icon id="pages" />
       {edition.label}
     </a>
@@ -67,7 +67,7 @@ function Choices({ choices, onClose }: Pick<ActionsProps, 'choices' | 'onClose'>
         </details>
       )}
       {web && (
-        <a class="action" href={web} onClick={onClose}>
+        <a class="action" href={web} on:click={onClose}>
           <Icon id="next" />
           Открыть в Marvel
         </a>
@@ -90,24 +90,24 @@ function Actions(props: ActionsProps) {
       <div class="choiceLinks">
         <Choices choices={props.choices} onClose={props.onClose} />
       </div>
-      <button class="action" id="favorite" onClick={props.onFavorite}>
+      <button class="action" id="favorite" on:click={props.onFavorite}>
         <Icon id="heart" />
         <span>{props.favorite ? 'Убрать из избранного' : 'В избранное'}</span>
       </button>
-      <button class="action" id="readIt" onClick={props.onRead}>
+      <button class="action" id="readIt" on:click={props.onRead}>
         <Icon id="done" />
         <span>{props.read ? 'Снять отметку о прочтении' : 'Отметить прочитанным'}</span>
       </button>
-      <button class="action" id="edit" hidden={!props.onEdit} onClick={props.onEdit}>
+      <button class="action" id="edit" hidden={!props.onEdit} on:click={props.onEdit}>
         <Icon id="pen" />
         Изменить
       </button>
-      <button class="action danger" id="remove" hidden={!props.onRemove} onClick={props.onRemove}>
+      <button class="action danger" id="remove" hidden={!props.onRemove} on:click={props.onRemove}>
         <Icon id="trash" />
         Удалить из библиотеки
       </button>
       {props.onRestart && (
-        <button class="action" id="restartBook" onClick={props.onRestart}>
+        <button class="action" id="restartBook" on:click={props.onRestart}>
           <Icon id="pages" />
           Читать сначала
         </button>
@@ -117,6 +117,5 @@ function Actions(props: ActionsProps) {
 }
 
 export function renderBookActions(dialog: HTMLDialogElement, props: ActionsProps) {
-  render(null, dialog);
-  render(<Actions {...props} />, dialog);
+  mountPanel(dialog, <Actions {...props} />);
 }

@@ -1,6 +1,7 @@
-import { render } from 'preact';
-import { useState } from 'preact/hooks';
+import { atom, computed } from '@reatom/core';
+import * as jsx from '@reatom/jsx';
 import { CloseButton, DownloadButton, Icon, type DownloadAction } from './book-controls';
+import { mountPanel } from './mount-panel';
 
 interface Chapter {
   title: string;
@@ -46,13 +47,16 @@ function VolumeContents({
   chapters,
   onChapter,
 }: ContentsProps) {
-  const [filter, setFilter] = useState('');
+  const filter = atom('', 'contents.filter');
   const categories = new Set(chapters.map((chapter) => chapter.category));
   const filters =
     categories.size > 1 ? ['', ...categories].filter((name) => name !== 'Другие') : [];
   if (filters.length && categories.has('Другие')) filters.push('Другие');
-  const visible = (chapter: Chapter) => !filter || chapter.category === filter;
-  const count = chapters.filter(visible).length;
+  const visible = (chapter: Chapter) => !filter() || chapter.category === filter();
+  const count = computed(() => {
+    const n = chapters.filter(visible).length;
+    return n + ' ' + chapterWord(n);
+  }, 'contents.chapterCount');
   return (
     <>
       <div class="volumeInfo">
@@ -60,13 +64,12 @@ function VolumeContents({
         <div>
           <h3 id="volumeTitle">{title}</h3>
           <p>
-            <span id="chapterCount">{count + ' ' + chapterWord(count)}</span> ·{' '}
-            <span id="volumeMeta">{meta}</span>
+            <span id="chapterCount">{count}</span> · <span id="volumeMeta">{meta}</span>
           </p>
         </div>
       </div>
       <div class="volumeTools">
-        <a class="volumeStart primary" href={start.href} onClick={start.onRead}>
+        <a class="volumeStart primary" href={start.href} on:click={start.onRead}>
           <Icon id="pages" />
           {start.label}
         </a>
@@ -80,7 +83,7 @@ function VolumeContents({
               Другие издания
             </summary>
             {copies.map((copy) => (
-              <button class="action" onClick={copy.onChoose}>
+              <button class="action" on:click={copy.onChoose}>
                 {copy.label}
               </button>
             ))}
@@ -90,9 +93,9 @@ function VolumeContents({
       <div id="chapterFilters" role="group" aria-label="Серии в томе">
         {filters.map((name) => (
           <button
-            aria-pressed={name === filter}
-            onClick={(event) => {
-              setFilter(name);
+            aria-pressed={() => name === filter()}
+            on:click={(event) => {
+              filter.set(name);
               event.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' });
             }}
           >
@@ -105,9 +108,9 @@ function VolumeContents({
           <div
             class={chapter.focused ? 'chapter focusIssue' : 'chapter'}
             aria-current={chapter.current ? 'page' : undefined}
-            hidden={!visible(chapter)}
+            hidden={() => !visible(chapter)}
           >
-            <a href={chapter.href} onClick={onChapter}>
+            <a href={chapter.href} on:click={onChapter}>
               <span class="seq">{String(index + 1).padStart(2, '0')}</span>
               <span>
                 {chapter.title}
@@ -119,7 +122,7 @@ function VolumeContents({
               class="chapterOptions"
               aria-label={'Действия · ' + chapter.title}
               aria-haspopup="dialog"
-              onClick={chapter.onOptions}
+              on:click={chapter.onOptions}
             >
               <Icon id="dots" />
             </button>
@@ -130,28 +133,45 @@ function VolumeContents({
   );
 }
 
-// При смене тома сохраняем сам select и его фокус, но сбрасываем фильтр и раскрытое меню.
-let revision = 0;
-export function renderContents(dialog: HTMLDialogElement, props: ContentsProps) {
-  render(
-    <>
-      <div class="row">
-        <h2>Оглавление</h2>
-        <select
-          id="volumePicker"
-          aria-label="Перейти к тому"
-          hidden={props.volumes.length < 2}
-          value={props.id}
-          onChange={(event) => props.onVolume(event.currentTarget.value)}
-        >
-          {props.volumes.map((volume) => (
-            <option value={volume.id}>{volume.label}</option>
-          ))}
-        </select>
-        <CloseButton onClose={props.onClose} />
-      </div>
-      <VolumeContents key={++revision} {...props} />
-    </>,
-    dialog,
+function mountContents(dialog: HTMLDialogElement) {
+  let current: ContentsProps;
+  const picker = (
+    <select
+      id="volumePicker"
+      aria-label="Перейти к тому"
+      on:change={(event) => current.onVolume(event.currentTarget.value)}
+    />
+  ) as HTMLSelectElement;
+  const header = (
+    <div class="row">
+      <h2>Оглавление</h2>
+      {picker}
+      <CloseButton onClose={() => current.onClose()} />
+    </div>
   );
+  mountPanel(dialog, header);
+
+  return (props: ContentsProps) => {
+    current = props;
+    picker.hidden = props.volumes.length < 2;
+    picker.replaceChildren(
+      ...props.volumes.map((volume) => <option value={volume.id}>{volume.label}</option>),
+    );
+    picker.value = props.id;
+    // Сохраняем фокус на select. Контроллер сразу измеряет главы для прокрутки,
+    // поэтому новое тело со сброшенным фильтром вставляем синхронно.
+    while (header.nextSibling) header.nextSibling.remove();
+    dialog.append(<VolumeContents {...props} />);
+  };
+}
+
+const views = new WeakMap<HTMLDialogElement, ReturnType<typeof mountContents>>();
+
+export function renderContents(dialog: HTMLDialogElement, props: ContentsProps) {
+  let update = views.get(dialog);
+  if (!update) {
+    update = mountContents(dialog);
+    views.set(dialog, update);
+  }
+  update(props);
 }

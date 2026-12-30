@@ -148,3 +148,54 @@ test('Онлайн без загрузки, переход к следующей
   await closed(page);
   expect(await page.evaluate(() => window.PanelArcs.queues())).toEqual([]);
 });
+
+async function startOnlineArc(page, origin) {
+  await catalog(page, origin);
+  await page.evaluate(() => {
+    window.PanelArcs.resume = (key) => (window.resumedArc = key);
+  });
+  const shelf = page.locator('#shelf');
+  const nav = page.locator('#arcView');
+  const name = 'Столкновение миров';
+  for (const arc of ['Думсдей', 'Путь к Бесконечности', name]) {
+    await button(shelf, arc).click();
+  }
+  const dialog = await open(page, button(nav, 'Начать арку'), name);
+  await button(dialog, 'Начать чтение').click();
+  await closed(page);
+  await expect(button(nav, 'Продолжить')).toBeVisible();
+  expect(await page.evaluate(() => window.resumedArc)).toBe('guide:incursions');
+  return { nav, name };
+}
+
+test('После остановки незавершённой арки фокус остаётся на кнопке в заголовке', async ({
+  page,
+  origin,
+}) => {
+  const { nav, name } = await startOnlineArc(page, origin);
+  const manage = button(nav, 'Настройки арки');
+  await manage.focus();
+  const dialog = await open(page, manage, name);
+  await button(dialog, 'Убрать из активных').click();
+  await closed(page);
+  await expect(button(nav, 'Продолжить')).toHaveCount(0);
+  await expect(button(nav, 'Начать арку')).toBeFocused();
+});
+
+test('После завершения арки в фоне фокус остаётся на кнопке настроек активной арки', async ({
+  page,
+  origin,
+}) => {
+  const { name } = await startOnlineArc(page, origin);
+  await button(page, 'На плате').click();
+  const settings = button(page, 'Настройки арки «' + name + '»');
+  await settings.focus();
+  await expect(settings).toBeFocused();
+  await page.evaluate(() => {
+    const read = new Set(window.PanelArcs.queues()[0].books.map((book) => book.id));
+    window.smartIsRead = (book) => read.has(book.id);
+    window.dispatchEvent(new Event('panel:arcs'));
+  });
+  await expect(button(page, 'Дальше · Южный путь')).toBeVisible();
+  await expect(settings).toBeFocused();
+});

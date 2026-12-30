@@ -1,4 +1,4 @@
-import { render } from 'preact';
+import * as jsx from '@reatom/jsx';
 
 type Mode = 'smart' | 'all';
 
@@ -38,10 +38,10 @@ function ArcOptions({
     <>
       <div class="row">
         <h2 id="arcOptionsTitle">{title}</h2>
-        <button class="close" aria-label="Закрыть" onClick={onClose}>
-          <svg class="i" aria-hidden="true">
-            <use href="#cross" />
-          </svg>
+        <button class="close" aria-label="Закрыть" on:click={onClose}>
+          <svg:svg class="i" aria-hidden="true">
+            <svg:use href="#cross" />
+          </svg:svg>
         </button>
       </div>
       {available > 0 ? (
@@ -57,18 +57,17 @@ function ArcOptions({
           </p>
           {options.map(({ mode, label, hint }) => (
             <button
-              key={mode}
               class="arcOption"
               aria-current={activeMode === mode ? 'true' : undefined}
-              onClick={() => onChoose(mode)}
+              on:click={() => onChoose(mode)}
             >
               <span>
                 <strong>{label}</strong>
                 <small>{hint}</small>
               </span>
-              <svg class="i" aria-hidden="true">
-                <use href={activeMode === mode ? '#done' : '#next'} />
-              </svg>
+              <svg:svg class="i" aria-hidden="true">
+                <svg:use href={activeMode === mode ? '#done' : '#next'} />
+              </svg:svg>
             </button>
           ))}
         </>
@@ -76,14 +75,14 @@ function ArcOptions({
         !activeMode && (
           <>
             <p>Выпуски этой арки открываются онлайн. Скачивание недоступно.</p>
-            <button class="primary" onClick={() => onChoose('smart')}>
+            <button class="primary" on:click={() => onChoose('smart')}>
               Начать чтение
             </button>
           </>
         )
       )}
       {activeMode && (
-        <button class="secondary" onClick={onStop}>
+        <button class="secondary" on:click={onStop}>
           Убрать из активных
         </button>
       )}
@@ -92,6 +91,6 @@ function ArcOptions({
 }
 
 export function mountArcOptions(dialog: HTMLDialogElement, props: ArcOptionsProps) {
-  render(<ArcOptions {...props} />, dialog);
-  return () => render(null, dialog);
+  dialog.replaceChildren(<ArcOptions {...props} />);
+  return () => dialog.replaceChildren();
 }

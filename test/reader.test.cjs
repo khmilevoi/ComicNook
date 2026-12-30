@@ -8,27 +8,39 @@ const zoomModules = ['../translation/reading-order','zoom'];
 const reader = ['reviewed-layout','editorial','jev','bubbles',...zoomModules,'reader'].map(scriptSource).join('\n');
 
 async function openReader(detect, mode = 'panels', movement, dialogues, dialogueMotion, service, arc, options = {}) {
-  const elements = {};
+  const focus = {};
   function element() {
     const classes = new Set();
     return {
-      style:{},dataset:{},clientWidth:320,clientHeight:640,
-      setAttribute(name,value){this[name] = value;},
-      removeAttribute(name){delete this[name];},
-      replaceChildren(child){this.firstChild = child; this.textContent = '';},
+      style:{},dataset:{},attributes:{},clientWidth:320,clientHeight:640,
+      setAttribute(name,value){
+        if (name.startsWith('data-')) this.dataset[name.slice(5)] = String(value);
+        else this.attributes[name] = String(value);
+      },
+      removeAttribute(name){
+        if (name.startsWith('data-')) delete this.dataset[name.slice(5)];
+        else delete this.attributes[name];
+      },
       classList:{
+        get value(){ return [...classes].join(' '); },
+        set value(value){
+          classes.clear();
+          for (const cls of value.split(/\s+/).filter(Boolean)) classes.add(cls);
+        },
         add:c => classes.add(c), remove:c => classes.delete(c), contains:c => classes.has(c),
         toggle:(c,on) => on ? classes.add(c) : classes.delete(c)
       },
-      focus(){}, addEventListener(name,fn){ this[name] = fn; }
+      focus(options){ focus.active = this; focus.options = options; },
+      select(){ focus.selected = this; },
+      showModal(){ this.open = true; },
+      close(){ this.open = false; this.onclose(); },
+      addEventListener(name,fn){
+        this['on'+name] = fn;
+        if (name !== 'close') this[name] = fn;
+      }
     };
   }
-  const images = [];
-  const findImage = selector => images.find(image => selector === '#' + image.id ||
-    selector === '.' + image.className) ?? null;
-  const $ = id => id === '#pageImage' ? findImage(id) : elements[id] ||= element();
-  $('#paper').querySelector = findImage;
-  $('#paper').prepend = image => images.unshift(image);
+  const {$,Node,mountReader,mountReaderSettings} = readerView(element);
   const pending = new Map(), timers = new Map(), preference = {matches:false};
   let id = 0, now = 1;
   const window = {...element(),PanelAnalysis:service,PanelDetector:{detect},matchMedia:()=>preference,
@@ -74,30 +86,20 @@ async function openReader(detect, mode = 'panels', movement, dialogues, dialogue
       chaptersByBook.get(id).push({issue,source});
       copies.set(issue.id,source);
     }
-    $('#readerChapters').querySelector = $;
   }
   runInNewContext(reader,{
-    mountReaderSettings(dialog,props) {
-      $('#readingMode').onchange = props.onModeChange;
-      $('#readingMotion').onchange = props.onMotionChange;
-      $('#smartDialogues').onchange = props.onDialoguesChange;
-      $('#dialogueMotion').onchange = props.onDialogueMotionChange;
-    },
+    mountReader,mountReaderSettings,
     AbortController,AbortSignal,TextDecoder,URL,setTimeout:window.setTimeout,clearTimeout:window.clearTimeout,
-    mountReader: readerView($),
     closeOnBackdrop() {},
     $,window,localStorage,location,history,navigator:{onLine:!options.offline,connection:{saveData:true}},
     document:{body:element(),querySelector:()=>null,createElement:()=>({
       ...element(),remove(){this.removed=true;},
       getContext:()=>({fillRect(){},scale(){},translate(){},rect(){},clip(){},drawImage(){},getImageData:(x,y,width,height)=>({width,height,data:options.preview})})
     })},
-    Image:class {
-      constructor(){Object.assign(this,element(),{naturalWidth:1000,naturalHeight:1500});}
+    Image:class extends Node {
+      constructor(){super('img');this.naturalWidth=1000;this.naturalHeight=1500;}
       async decode(){return options.decode?.(this);}
-      replaceWith(next){images.splice(images.indexOf(this),1,next);}
-      after(copy){images.splice(images.indexOf(this)+1,0,copy);}
-      get translation(){return images[images.indexOf(this)+1];}
-      remove(){images.splice(images.indexOf(this),1);}
+      get translation(){return this.nextSibling?.className === 'translatedPage' ? this.nextSibling : undefined;}
     },
     localBooks,chaptersByBook,issueOnlyIds:new Set(options.singles),
     bestCopy:id=>copies.get(id),shelfRecord:issue=>({...issue}),
@@ -106,10 +108,84 @@ async function openReader(detect, mode = 'panels', movement, dialogues, dialogue
   });
   await new Promise(resolve => setImmediate(resolve));
   if (!options.deferLoad) await $('#pageImage').onload();
-  return {$,window,localStorage,advance,pending,preference,localBooks,timers};
+  return {$,window,localStorage,advance,pending,preference,localBooks,timers,focus};
 }
 
 const pair = () => [{x:0,y:0,w:.5,h:.5},{x:.5,y:0,w:.5,h:.5}];
+
+test('предпросмотр ползунка не заменяет страницу, отпускание загружает выбранный оригинал',async () => {
+  const {$,localBooks} = await openReader(pair,'page');
+  const image = $('#pageImage'), seek = $('#seek');
+  seek.valueAsNumber = 2;
+  seek.oninput({currentTarget:seek});
+  assert.equal($('#folio span').textContent,'2 / 2');
+  assert.equal($('#pageImage'),image);
+  assert.equal(image.src,'library/book/1.jpg');
+  seek.onchange({currentTarget:seek});
+  const next = $('#pageImage');
+  assert.notEqual(next,image);
+  assert.equal(next.src,'library/book/2.jpg');
+  assert.equal(next.draggable,false);
+  assert.equal(localBooks[0].page,1);
+  await next.onload();
+  assert.equal($('#pageImage'),next);
+  assert.equal(localBooks[0].page,2);
+});
+
+test('форма выделяет номер и возвращает фокус на страницу при переходе',async () => {
+  const {$,focus} = await openReader(pair,'page');
+  const form = $('#jumpForm'), input = $('#jump');
+  assert.equal(form.hidden,true);
+  $('#folio').onclick();
+  assert.equal(form.hidden,false);
+  assert.equal(focus.active,input);
+  assert.equal(focus.selected,input);
+  $('#cancelJump').onclick();
+  assert.equal(form.hidden,true);
+  $('#folio').onclick();
+  input.valueAsNumber = 2;
+  form.elements = {namedItem:name => name === 'jump' ? input : null};
+  let prevented = false;
+  form.onsubmit({currentTarget:form,preventDefault(){ prevented = true; }});
+  assert.equal(prevented,true);
+  assert.equal(form.hidden,true);
+  assert.equal(focus.active,$('#paper'));
+  assert.equal(focus.options.preventScroll,true);
+  assert.equal($('#pageImage').src,'library/book/2.jpg');
+});
+
+test('настройки закрывают ввод номера, сохраняют выбор и возвращают фокус на кнопку',async () => {
+  const {$,focus,localStorage} = await openReader(pair,'page');
+  const button = $('#openReaderSettings'), dialog = $('#readerSettings'), mode = $('#readingMode');
+  $('#folio').onclick();
+  button.onclick();
+  assert.equal($('#jumpForm').hidden,true);
+  assert.equal(dialog.open,true);
+  assert.equal(String(button['aria-expanded']),'true');
+  mode.value = 'width';
+  mode.onchange();
+  assert.equal(localStorage['panel.readingMode'],'width');
+  dialog.close();
+  assert.equal(String(button['aria-expanded']),'false');
+  assert.equal(focus.active,button);
+  assert.equal(focus.options.preventScroll,true);
+  button.onclick();
+  assert.equal($('#readingMode'),mode);
+  assert.equal(mode.value,'width');
+});
+
+test('касания за границами стрелок и перевода отменяются без захвата левой границы',async () => {
+  const {$} = await openReader(pair,'panels');
+  for (const id of ['#nextPage','#nextSheet','#translatePage']) {
+    const button = $(id);
+    button.getBoundingClientRect = () => ({left:10,right:50});
+    for (const x of [9,10,49,50]) {
+      let prevented = false;
+      button.ontouchstart({currentTarget:button,changedTouches:[{clientX:x}],preventDefault(){ prevented = true; }});
+      assert.equal(prevented,x === 9 || x === 50,id + ' x=' + x);
+    }
+  }
+});
 
 test('only weak local guesses on a single-panel opening with a large title lose auto zoom',async () => {
   const preview = new Uint8Array(320*480*4);
@@ -1714,13 +1790,13 @@ test('async detection shows page immediately, queues only one step and ignores o
   assert.equal($('#paper').classList.contains('loading'),false);
   const status = $('#frameStatus');
   assert.equal(status.textContent,'');
-  assert.equal(status.firstChild.id,'scanPage');
+  assert.equal(status.querySelector('use').href,'#scanPage');
   assert.equal(status['aria-label'],'Распознавание кадров');
   assert.equal(status.title,status['aria-label']);
   assert.equal(service.jobs[0].speech,false);
   $('#nextPage').onclick();
   $('#nextSheet').onclick();
-  assert.equal(status.firstChild.id,'loadPage');
+  assert.equal(status.querySelector('use').href,'#loadPage');
   assert.equal(status['aria-label'],'Загрузка страницы');
   $('#pageImage').onload();
   assert.equal(service.jobs.length,2);

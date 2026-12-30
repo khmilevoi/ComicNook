@@ -33,5 +33,6 @@ export default defineConfig(
   {
     files: ['**/*.{ts,tsx}'],
     extends: [ts.configs.recommended],
+    languageOptions: { parserOptions: { jsxPragma: 'jsx', jsxFragmentName: 'jsx' } },
   },
 );

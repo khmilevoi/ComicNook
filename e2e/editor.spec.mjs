@@ -177,3 +177,34 @@ test('Импорт библиотеки, повреждённый файл, от
   await expect(page.locator('#shelf h3')).toHaveText(['Комета', 'Орбита']);
   expect((await library(page)).books).toMatchObject([{ id: '72', title: 'Волна', fav: true }]);
 });
+
+test('Отправка редактора проверяет поля и читает их текущие значения без события input', async ({
+  page,
+}) => {
+  await page.locator('#add').click();
+  const editor = page.locator('#editor');
+  const save = editor.locator('#save');
+  await save.click();
+  await expect(editor.locator('#address')).toBeFocused();
+  await expect(editor.getByRole('alert')).toBeEmpty();
+
+  await editor.locator('#address').fill('42');
+  await editor.locator('#coverUrl').fill('bad-url');
+  await save.click();
+  await expect(editor.locator('#coverUrl')).toBeFocused();
+  await expect(editor.getByRole('alert')).toBeEmpty();
+
+  const closed = await editor.evaluate((dialog) => {
+    dialog.querySelector('#address').value = '73';
+    dialog.querySelector('#name').value = '  Горизонт  ';
+    dialog.querySelector('#coverUrl').value = 'https://test.invalid/73.jpg';
+    dialog.querySelector('form').requestSubmit();
+    return !dialog.open;
+  });
+  expect(closed).toBe(true);
+  expect((await library(page)).books.at(-1)).toMatchObject({
+    id: '73',
+    title: 'Горизонт',
+    cover: 'https://test.invalid/73.jpg',
+  });
+});

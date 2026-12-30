@@ -1,7 +1,8 @@
-import { render } from 'preact';
-import { useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { action, atom, reatomFieldSet, sleep, withAbort, withAsync, wrap } from '@reatom/core';
+import * as jsx from '@reatom/jsx';
 import { CloseButton } from './book-controls';
 import { Cover } from './cover';
+import { mountPanel } from './mount-panel';
 
 interface Book {
   id: string;
@@ -48,59 +49,80 @@ function takeFile(input: HTMLInputElement) {
 const example = 'Например, New Avengers #1';
 
 function Editor({ book, lookup, safeImage, onSave, onExport, onImport, onClose }: EditorProps) {
-  const address = useRef<HTMLInputElement>(null);
-  const title = useRef<HTMLInputElement>(null);
-  const url = useRef<HTMLInputElement>(null);
-  const file = useRef<HTMLInputElement>(null);
-  const backup = useRef<HTMLInputElement>(null);
-  const timer = useRef<number | undefined>(undefined);
-  const [placeholder, setPlaceholder] = useState(example);
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [fileCover, setFileCover] = useState(book?.cover?.startsWith('data:') ? book.cover : '');
-  const [cover, setCover] = useState(book?.cover);
-  const preview = useMemo(() => ({ id: '1', title: '?', cover }), [cover]);
-  useLayoutEffect(() => () => clearTimeout(timer.current), []);
+  const placeholder = atom(example, 'editor.placeholder');
+  const error = atom('', 'editor.message');
+  const fileCover = atom(book?.cover?.startsWith('data:') ? book.cover : '', 'editor.fileCover');
+  const cover = atom(book?.cover, 'editor.cover');
+  const { fields } = reatomFieldSet(
+    {
+      address: book?.id || '',
+      title: book?.title || '',
+      url: book?.cover && !fileCover() ? book.cover : '',
+    },
+    'editor.form',
+  );
 
-  function changeAddress(value: string) {
-    setError('');
+  function field(form: HTMLFormElement, id: string) {
+    return form.elements.namedItem(id) as HTMLInputElement;
+  }
+
+  const changeAddress = action((input: HTMLInputElement) => {
+    error.set('');
     if (book) return;
-    const known = lookup(value);
-    setPlaceholder(known?.title || example);
-    if (!fileCover && !url.current!.value) setCover(known?.cover);
-  }
-  function changeUrl(value: string) {
-    clearTimeout(timer.current);
-    setFileCover('');
-    timer.current = window.setTimeout(() => setCover(safeImage(value)), 450);
-  }
-  async function changeFile(input: HTMLInputElement) {
+    const known = lookup(input.value);
+    placeholder.set(known?.title || example);
+    if (!fileCover() && !field(input.form!, 'coverUrl').value) cover.set(known?.cover);
+  }, 'editor.changeAddress');
+  const changeUrl = action(async (value: string) => {
+    fileCover.set('');
+    await wrap(sleep(450));
+    cover.set(safeImage(value));
+  }, 'editor.changeUrl').extend(withAbort());
+
+  const changeFile = action(async (input: HTMLInputElement) => {
     const picked = takeFile(input);
     if (!picked) return;
-    setBusy(true);
     try {
-      const jpeg = await readCover(picked, input);
+      const jpeg = await wrap(readCover(picked, input));
       if (!jpeg) return;
-      clearTimeout(timer.current);
-      setFileCover(jpeg);
-      url.current!.value = '';
-      setError('');
-      setCover(jpeg);
+      changeUrl.abort();
+      fileCover.set(jpeg);
+      field(input.form!, 'coverUrl').value = '';
+      fields.url.change('');
+      error.set('');
+      cover.set(jpeg);
     } catch {
-      setError('Выбери изображение JPEG, PNG или WebP до 16 МБ.');
-    } finally {
-      setBusy(false);
+      error.set('Выбери изображение JPEG, PNG или WebP до 16 МБ.');
     }
-  }
-  async function importFile(input: HTMLInputElement) {
+  }, 'editor.changeFile').extend(withAsync());
+  const importFile = action(async (input: HTMLInputElement) => {
     const picked = takeFile(input);
     if (!picked) return;
     try {
-      await onImport(picked);
+      await wrap(onImport(picked));
     } catch {
-      setError('Не удалось прочитать файл. Выбери JSON из экспорта Panel.');
+      error.set('Не удалось прочитать файл. Выбери JSON из экспорта Panel.');
     }
-  }
+  }, 'editor.importFile').extend(withAsync());
+
+  const file = (
+    <input
+      type="file"
+      id="file"
+      accept="image/png,image/jpeg,image/webp"
+      hidden
+      on:change={(event) => changeFile(event.currentTarget)}
+    />
+  ) as HTMLInputElement;
+  const backup = (
+    <input
+      type="file"
+      id="importFile"
+      accept=".json,application/json"
+      hidden
+      on:change={(event) => importFile(event.currentTarget)}
+    />
+  ) as HTMLInputElement;
 
   return (
     <>
@@ -110,54 +132,49 @@ function Editor({ book, lookup, safeImage, onSave, onExport, onImport, onClose }
       </div>
       <form
         id="form"
-        onSubmit={(event) => {
+        ref={() => () => changeUrl.abort()}
+        on:submit={(event) => {
           event.preventDefault();
+          // Автозаполнение может изменить поля без события input.
+          const form = event.currentTarget;
           const message = onSave(
-            address.current!.value,
-            title.current!.value.trim(),
-            url.current!.value.trim(),
-            fileCover,
+            field(form, 'address').value,
+            field(form, 'name').value.trim(),
+            field(form, 'coverUrl').value.trim(),
+            fileCover(),
           );
-          if (message) setError(message);
+          if (message) error.set(message);
         }}
       >
         <label class="field">
           Ссылка Marvel или ID выпуска
           <input
             id="address"
-            ref={address}
+            model:field={fields.address}
             required
-            maxLength={2000}
-            autoComplete="off"
+            maxlength={2000}
+            autocomplete="off"
             placeholder="Ссылка на выпуск или его номер ID"
-            autoCapitalize="off"
-            defaultValue={book?.id || ''}
-            onInput={(event) => changeAddress(event.currentTarget.value)}
+            autocapitalize="off"
+            on:input={(event) => changeAddress(event.currentTarget)}
           />
         </label>
         <label class="field">
           Название <span>· необязательно</span>
-          <input
-            id="name"
-            ref={title}
-            maxLength={120}
-            placeholder={placeholder}
-            defaultValue={book?.title || ''}
-          />
+          <input id="name" model:field={fields.title} maxlength={120} placeholder={placeholder} />
         </label>
         <div class="upload">
-          {cover && <Cover model={preview} />}
+          {() => cover() && <Cover model={{ id: '1', title: '?', cover: cover() }} />}
           <label class="field">
             Обложка <span>· необязательно</span>
             <input
               id="coverUrl"
-              ref={url}
+              model:field={fields.url}
               type="url"
-              autoComplete="off"
-              autoCapitalize="off"
-              placeholder={fileCover ? 'Файл выбран' : 'https://…'}
-              defaultValue={book?.cover && !book.cover.startsWith('data:') ? book.cover : ''}
-              onInput={(event) => changeUrl(event.currentTarget.value)}
+              autocomplete="off"
+              autocapitalize="off"
+              placeholder={() => (fileCover() ? 'Файл выбран' : 'https://…')}
+              on:input={(event) => changeUrl(event.currentTarget.value)}
             />
           </label>
           <button
@@ -166,60 +183,45 @@ function Editor({ book, lookup, safeImage, onSave, onExport, onImport, onClose }
             id="pick"
             aria-label="Выбрать обложку на устройстве"
             title="Выбрать обложку"
-            onClick={() => file.current!.click()}
+            on:click={() => file.click()}
           >
-            <svg class="i">
-              <use href="#photo" />
-            </svg>
+            <svg:svg class="i">
+              <svg:use href="#photo" />
+            </svg:svg>
           </button>
-          <input
-            type="file"
-            id="file"
-            ref={file}
-            accept="image/png,image/jpeg,image/webp"
-            hidden
-            onChange={(event) => changeFile(event.currentTarget)}
-          />
+          {file}
         </div>
         <p role="alert" class="error" id="error">
           {error}
         </p>
         <div class="foot">
-          <button type="button" class="secondary closeDialog" onClick={onClose}>
+          <button type="button" class="secondary closeDialog" on:click={onClose}>
             Отмена
           </button>
-          <button class="primary" id="save" disabled={busy}>
+          <button class="primary" id="save" disabled={() => !changeFile.ready()}>
             {book ? 'Сохранить' : 'Добавить'}
           </button>
         </div>
       </form>
       <div class="backup" hidden={!!book}>
-        <button id="downloadData" onClick={onExport}>
-          <svg class="i">
-            <use href="#download" />
-          </svg>
+        <button id="downloadData" on:click={onExport}>
+          <svg:svg class="i">
+            <svg:use href="#download" />
+          </svg:svg>
           Экспорт
         </button>
-        <button id="loadData" onClick={() => backup.current!.click()}>
-          <svg class="i">
-            <use href="#upload" />
-          </svg>
+        <button id="loadData" on:click={() => backup.click()}>
+          <svg:svg class="i">
+            <svg:use href="#upload" />
+          </svg:svg>
           Импорт
         </button>
-        <input
-          type="file"
-          id="importFile"
-          ref={backup}
-          accept=".json,application/json"
-          hidden
-          onChange={(event) => importFile(event.currentTarget)}
-        />
+        {backup}
       </div>
     </>
   );
 }
 
 export function renderEditor(dialog: HTMLDialogElement, props: EditorProps) {
-  render(null, dialog);
-  render(<Editor {...props} />, dialog);
+  mountPanel(dialog, <Editor {...props} />);
 }

@@ -1,7 +1,6 @@
-/** @jsxRuntime classic */
-/** @jsx jsx.h */
 import { action, atom, bind, computed } from '@reatom/core';
 import * as jsx from '@reatom/jsx';
+import { mountPanel } from './mount-panel';
 
 interface Issue {
   id: string;
@@ -11,15 +10,15 @@ interface Issue {
 export function createConfirmRemoval(dialog: HTMLDialogElement, remove: (id: string) => void) {
   const selected = atom<Issue | null>(null, 'confirmRemoval.selected');
   const title = computed(() => selected()?.title ?? '', 'confirmRemoval.title');
-  let view: ReturnType<typeof jsx.mount> | undefined;
+  let clear: (() => void) | undefined;
 
   dialog.addEventListener(
     'close',
     bind(() => {
       // После close() пользователь мог уже открыть диалог для другого выпуска.
       if (dialog.open) return;
-      view?.unmount();
-      view = undefined;
+      clear?.();
+      clear = undefined;
       selected.set(null);
     }),
   );
@@ -48,7 +47,7 @@ export function createConfirmRemoval(dialog: HTMLDialogElement, remove: (id: str
 
   return action(({ id, title }: Issue) => {
     selected.set({ id, title });
-    view ??= jsx.mount(dialog, <ConfirmRemoval />);
+    clear ??= mountPanel(dialog, <ConfirmRemoval />);
     dialog.showModal();
   }, 'confirmRemoval.open');
 }

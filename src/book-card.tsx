@@ -1,3 +1,5 @@
+import * as jsx from '@reatom/jsx';
+import { computed } from '@reatom/core';
 import { Icon } from './book-controls';
 import { Cover, type CoverModel } from './cover';
 
@@ -43,85 +45,122 @@ function Status({ downloaded = false }: { downloaded?: boolean }) {
   );
 }
 
-export function BookCard(props: BookCardProps) {
-  const {
-    title,
-    detail,
-    source,
-    issue,
-    first,
-    last,
-    label,
-    cover,
-    href,
-    onRead,
-    onOpen,
-    onOptions,
-    contents,
-    onBoard,
-    downloaded,
-    progress,
-    favorite,
-    read,
-  } = props;
+// Новая модель полки даёт ещё одну попытку после ошибки. Уже загруженное
+// изображение оставляем на месте при сортировке и смене вида.
+export function shelfCover(
+  current: () => { cover: CoverModel },
+  render: (model: CoverModel) => jsx.JSX.Element = (model) => <Cover model={model} />,
+) {
+  let previous: CoverModel | undefined;
+  let element: jsx.JSX.Element;
+  return () => {
+    const { cover } = current();
+    if (
+      !previous ||
+      previous.cover !== cover.cover ||
+      previous.fallback !== cover.fallback ||
+      previous.id !== cover.id ||
+      previous.title !== cover.title ||
+      previous.number !== cover.number ||
+      previous.badge !== cover.badge ||
+      (previous !== cover &&
+        cover.cover &&
+        element.querySelector('img')?.getAttribute('src') !== cover.cover)
+    ) {
+      element = render(cover);
+    }
+    previous = cover;
+    return element;
+  };
+}
+
+export function BookCard(props: BookCardProps & { current?: () => BookCardProps }) {
+  const book = props.current ?? (() => props);
+  const hasContents = computed(() => !!book().contents, 'library.book.hasContents');
   const attributes = {
     class: 'book',
-    'aria-label': label,
-    'aria-description': downloaded ? 'Скачано' : undefined,
+    'aria-label': () => book().label,
+    'aria-description': () => (book().downloaded ? 'Скачано' : undefined),
   };
   const main = (
     <>
-      <Cover model={cover}>
-        {onBoard && <Status />}
-        {progress && (
-          <span class={progress.issue ? 'progress issueProgress' : 'progress'} aria-hidden="true">
-            <span style={{ width: (100 * progress.current) / progress.total + '%' }} />
-          </span>
-        )}
-        {(favorite || read) && (
-          <span class="flags">
-            {favorite && <Icon id="heart" className="liked" />}
-            {read && <Icon id="done" />}
-          </span>
-        )}
-        {downloaded && <Status downloaded />}
-      </Cover>
+      {shelfCover(book, (cover) => (
+        <Cover model={cover}>
+          {() => book().onBoard && <Status />}
+          {() => {
+            const { progress } = book();
+            return (
+              progress && (
+                <span
+                  class={progress.issue ? 'progress issueProgress' : 'progress'}
+                  aria-hidden="true"
+                >
+                  <span style:width={(100 * progress.current) / progress.total + '%'} />
+                </span>
+              )
+            );
+          }}
+          {() => {
+            const { favorite, read } = book();
+            return (
+              (favorite || read) && (
+                <span class="flags">
+                  {favorite && <Icon id="heart" className="liked" />}
+                  {read && <Icon id="done" />}
+                </span>
+              )
+            );
+          }}
+          {() => book().downloaded && <Status downloaded />}
+        </Cover>
+      ))}
       <div class="caption">
-        <h3>{title}</h3>
-        <span class="meta">{detail}</span>
+        <h3>{() => book().title}</h3>
+        <span class="meta">{() => book().detail}</span>
       </div>
     </>
   );
   return (
-    <article data-issue={issue} data-source={source} data-first={first} data-last={last}>
-      {onOpen ? (
-        <button {...attributes} aria-haspopup="dialog" onClick={onOpen}>
+    <article
+      attr:data-issue={() => book().issue}
+      attr:data-source={() => book().source}
+      attr:data-first={() => book().first}
+      attr:data-last={() => book().last}
+    >
+      {props.onOpen ? (
+        <button {...attributes} aria-haspopup="dialog" on:click={() => book().onOpen?.()}>
           {main}
         </button>
       ) : (
-        <a {...attributes} href={href} onClick={onRead}>
+        <a
+          {...attributes}
+          attr:href={() => book().href}
+          on:click={(event) => book().onRead?.(event)}
+        >
           {main}
         </a>
       )}
       <button
         class="more"
-        aria-label={'Действия · ' + title}
+        aria-label={() => 'Действия · ' + book().title}
         aria-haspopup="dialog"
-        onClick={onOptions}
+        on:click={() => book().onOptions()}
       >
         <Icon id="dots" />
       </button>
-      {contents && (
-        <button
-          class="contentsButton"
-          aria-label={contents.label}
-          aria-haspopup="dialog"
-          onClick={contents.onOpen}
-        >
-          <Icon id="pages" />В томе
-          <Icon id="next" />
-        </button>
-      )}
+      {() =>
+        hasContents() && (
+          <button
+            class="contentsButton"
+            aria-label={() => book().contents?.label}
+            aria-haspopup="dialog"
+            on:click={() => book().contents?.onOpen()}
+          >
+            <Icon id="pages" />В томе
+            <Icon id="next" />
+          </button>
+        )
+      }
     </article>
   );
 }

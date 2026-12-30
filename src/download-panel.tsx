@@ -1,7 +1,8 @@
-import { Fragment, render } from 'preact';
-import { useMemo } from 'preact/hooks';
-import { CloseButton } from './book-controls';
+import { action, atom, batch, computed, withMemo } from '@reatom/core';
+import * as jsx from '@reatom/jsx';
+import { CloseButton, Icon } from './book-controls';
 import { bytes } from './download-presentation';
+import { mountPanel } from './mount-panel';
 
 interface Row {
   id: string;
@@ -54,102 +55,6 @@ interface PanelProps {
   help: string;
 }
 
-function RowContent({ row, actions }: { row: Row; actions: Actions }) {
-  return (
-    <>
-      <strong>{row.label}</strong>
-      <small>{row.text}</small>
-      <progress
-        aria-label={row.title}
-        hidden={row.hidden}
-        max={row.max}
-        value={row.value ?? undefined}
-      />
-      <nav>
-        {row.href ? (
-          <a aria-label={'Читать · ' + row.title} href={row.href} onClick={actions.read}>
-            <svg class="i" aria-hidden="true">
-              <use href="#pages" />
-            </svg>
-            Читать
-          </a>
-        ) : row.pause !== undefined ? (
-          <button disabled={row.disabled} onClick={() => actions.toggle(row.id)}>
-            {row.pause ? 'Приостановить' : 'Продолжить'}
-          </button>
-        ) : null}
-        {row.failedPage && (
-          <a href={row.failedPage.href} onClick={actions.read}>
-            Открыть стр. {row.failedPage.page}
-          </a>
-        )}
-        {row.erase && (
-          <button class="erase" disabled={row.erasing} onClick={() => actions.erase(row.id)}>
-            <svg class="i" aria-hidden="true">
-              <use href="#trash" />
-            </svg>
-            {row.erase}
-          </button>
-        )}
-        {row.translationPaused !== undefined && (
-          <button
-            disabled={row.translationDisabled}
-            onClick={() => actions.toggleTranslation(row.id)}
-          >
-            {row.translationPaused ? 'Возобновить перевод' : 'Остановить перевод'}
-          </button>
-        )}
-      </nav>
-    </>
-  );
-}
-
-function DownloadGroup({
-  group,
-  actions,
-  nested,
-}: {
-  group: Group;
-  actions: Actions;
-  nested?: boolean;
-}) {
-  const { row, copies, children, key } = group;
-  const content = (
-    <>
-      <RowContent row={row} actions={actions} />
-      {copies.length > 0 && (
-        <details data-section={'savedCopies:' + key} class="savedCopies">
-          <summary>Копии · {copies.length}</summary>
-          {copies.map((copy) => (
-            <div key={copy.id} class="savedCopy" data-download-id={copy.id}>
-              <RowContent row={copy} actions={actions} />
-            </div>
-          ))}
-        </details>
-      )}
-      {children.length > 0 && (
-        <details data-section={'savedChapters:' + key} class="savedChapters">
-          <summary>Сохранённые выпуски · {children.length}</summary>
-          {children.map((child) => (
-            <DownloadGroup key={child.key} group={child} actions={actions} nested />
-          ))}
-        </details>
-      )}
-    </>
-  );
-  const id = copies.length ? undefined : row.id;
-  return nested ? (
-    <div class="savedIssue" data-download-id={id}>
-      {content}
-    </div>
-  ) : (
-    <div class="savedBook">
-      <img alt="" src={group.cover} />
-      <div data-download-id={id}>{content}</div>
-    </div>
-  );
-}
-
 interface SmartControls {
   enabled: boolean;
   paused: boolean;
@@ -158,7 +63,159 @@ interface SmartControls {
   resume: () => void;
 }
 
-function ArcDownloads({ smart }: { smart?: SmartControls }) {
+// Обновление прогресса не должно отсоединять кнопки с фокусом или закрывать details.
+// Удалённые строки не переиспользуем: после размонтирования их подписки уже сняты.
+function keyedRows<T>(
+  name: string,
+  rows: () => T[],
+  key: (row: T) => string,
+  view: (row: () => T, id: string) => jsx.JSX.Element,
+) {
+  const index = computed(() => new Map(rows().map((row) => [key(row), row])), name + '.index');
+  const nodes = computed<Map<string, jsx.JSX.Element>>((previous) => {
+    const next = new Map<string, jsx.JSX.Element>();
+    for (const [id, initial] of index()) {
+      const node = previous?.get(id) ?? view(() => index().get(id) ?? initial, id);
+      next.set(id, node);
+    }
+    return next;
+  }, name + '.nodes');
+  return computed(() => [...nodes().values()], name).extend(withMemo());
+}
+
+function when(visible: () => boolean, view: () => jsx.JSX.Element) {
+  const shown = computed(visible, 'downloads.visible');
+  return () => shown() && view();
+}
+
+type ActionsSource = () => Actions;
+
+function RowContent({ row, actions }: { row: () => Row; actions: ActionsSource }) {
+  return (
+    <>
+      <strong>{() => row().label}</strong>
+      <small>{() => row().text}</small>
+      <progress
+        aria-label={() => row().title}
+        hidden={() => row().hidden}
+        max={() => row().max}
+        attr:value={() => row().value}
+      />
+      <nav>
+        {when(
+          () => !!row().href,
+          () => (
+            <a
+              aria-label={() => 'Читать · ' + row().title}
+              href={() => row().href}
+              on:click={(event) => actions().read(event)}
+            >
+              <Icon id="pages" />
+              Читать
+            </a>
+          ),
+        )}
+        {when(
+          () => !row().href && row().pause !== undefined,
+          () => (
+            <button disabled={() => row().disabled} on:click={() => actions().toggle(row().id)}>
+              {() => (row().pause ? 'Приостановить' : 'Продолжить')}
+            </button>
+          ),
+        )}
+        {when(
+          () => !!row().failedPage,
+          () => (
+            <a href={() => row().failedPage?.href} on:click={(event) => actions().read(event)}>
+              Открыть стр. {() => row().failedPage?.page}
+            </a>
+          ),
+        )}
+        {when(
+          () => !!row().erase,
+          () => (
+            <button
+              class="erase"
+              disabled={() => row().erasing}
+              on:click={() => actions().erase(row().id)}
+            >
+              <Icon id="trash" />
+              {() => row().erase}
+            </button>
+          ),
+        )}
+        {when(
+          () => row().translationPaused !== undefined,
+          () => (
+            <button
+              disabled={() => row().translationDisabled}
+              on:click={() => actions().toggleTranslation(row().id)}
+            >
+              {() => (row().translationPaused ? 'Возобновить перевод' : 'Остановить перевод')}
+            </button>
+          ),
+        )}
+      </nav>
+    </>
+  );
+}
+
+function downloadGroups(groups: () => Group[], actions: ActionsSource, nested = false) {
+  return keyedRows(
+    'downloads.groups',
+    groups,
+    (group) => group.key,
+    (group, key) => {
+      const copies = () => group().copies;
+      const children = () => group().children;
+      const content = (
+        <>
+          <RowContent row={() => group().row} actions={actions} />
+          {when(
+            () => copies().length > 0,
+            () => (
+              <details data-section={'savedCopies:' + key} class="savedCopies">
+                <summary>Копии · {() => copies().length}</summary>
+                {keyedRows(
+                  'downloads.copies',
+                  copies,
+                  (copy) => copy.id,
+                  (copy, id) => (
+                    <div class="savedCopy" data-download-id={id}>
+                      <RowContent row={copy} actions={actions} />
+                    </div>
+                  ),
+                )}
+              </details>
+            ),
+          )}
+          {when(
+            () => children().length > 0,
+            () => (
+              <details data-section={'savedChapters:' + key} class="savedChapters">
+                <summary>Сохранённые выпуски · {() => children().length}</summary>
+                {downloadGroups(children, actions, true)}
+              </details>
+            ),
+          )}
+        </>
+      );
+      const id = () => (copies().length ? undefined : group().row.id);
+      return nested ? (
+        <div class="savedIssue" data-download-id={id}>
+          {content}
+        </div>
+      ) : (
+        <div class="savedBook">
+          <img alt="" src={() => group().cover} />
+          <div data-download-id={id}>{content}</div>
+        </div>
+      );
+    },
+  );
+}
+
+function ArcDownloads({ smart }: { smart: () => SmartControls | undefined }) {
   return (
     <>
       <div class="smart">
@@ -166,16 +223,16 @@ function ArcDownloads({ smart }: { smart?: SmartControls }) {
         <button
           id="smartPause"
           type="button"
-          hidden={!smart?.enabled || smart.paused}
-          onClick={smart?.pause}
+          hidden={() => !smart()?.enabled || !!smart()?.paused}
+          on:click={() => smart()?.pause()}
         >
           Приостановить
         </button>
         <button
           id="smartResume"
           type="button"
-          hidden={!smart?.enabled || !smart.paused}
-          onClick={smart?.resume}
+          hidden={() => !smart()?.enabled || !smart()?.paused}
+          on:click={() => smart()?.resume()}
         >
           Возобновить
         </button>
@@ -185,95 +242,102 @@ function ArcDownloads({ smart }: { smart?: SmartControls }) {
         сохраняет все доступные выпуски. Для загрузки оставь Panel открытым.
       </p>
       <small id="smartStatus" role="status">
-        {smart?.status}
+        {() => smart()?.status}
       </small>
     </>
   );
 }
 
-function DownloadDetails(props: PanelProps) {
-  const { groups, actions, ready, notice, secureLink, error } = props;
+function DownloadDetails({ panel }: { panel: () => PanelProps }) {
+  const actions = () => panel().actions;
   return (
     <>
-      <div id="downloadMeter" hidden={!ready}>
+      <div id="downloadMeter" hidden={() => !panel().ready}>
         <div id="downloadSpace">
-          {/* При смене высоты диалога Chromium может сохранить прежнее округление
-              координат текста. Обновляем обе подписи вместе, как в исходной панели. */}
-          <strong>
-            <Fragment key={props.revision}>{ready && 'Занято ' + bytes(props.used)}</Fragment>
-          </strong>
-          <span>
-            <Fragment key={props.revision}>
-              {ready && 'Доступно ' + bytes(props.available)}
-            </Fragment>
-          </span>
+          {/* Пересоздаём обе подписи вместе, чтобы Chromium округлял координаты
+              текста заново при изменении высоты диалога. */}
+          <strong>{() => panel().ready && <>{'Занято ' + bytes(panel().used)}</>}</strong>
+          <span>{() => panel().ready && <>{'Доступно ' + bytes(panel().available)}</>}</span>
         </div>
-        <progress aria-label="Место для загрузок" max={props.limit} value={props.used} />
+        <progress
+          aria-label="Место для загрузок"
+          max={() => panel().limit}
+          value={() => panel().used}
+        />
       </div>
       <p id="downloadStatus" role="status">
-        {notice}
-        {secureLink && (
-          <>
-            {' '}
-            <a href={secureLink}>Открыть защищённую версию</a>
-          </>
+        {() => panel().notice}
+        {when(
+          () => !!panel().secureLink,
+          () => (
+            <>
+              {' '}
+              <a href={() => panel().secureLink}>Открыть защищённую версию</a>
+            </>
+          ),
         )}
       </p>
-      <p id="downloadError" class="error" role="alert" hidden={!error}>
-        {error}
+      <p id="downloadError" class="error" role="alert" hidden={() => !panel().error}>
+        {() => panel().error}
       </p>
-      <p id="downloadHint" hidden={!ready || groups.length > 0}>
+      <p id="downloadHint" hidden={() => !panel().ready || panel().groups.length > 0}>
         <strong>Читай без интернета</strong>В меню «…» на обложке выбери «Скачать книгу» или
         «Скачать выпуск». Здесь появятся сохранённые копии.
       </p>
-      <div id="downloadList">
-        {groups.map((group) => (
-          <DownloadGroup key={group.key} group={group} actions={actions} />
-        ))}
-      </div>
-      <div id="installPanel" hidden={!props.showInstall}>
+      <div id="downloadList">{downloadGroups(() => panel().groups, actions)}</div>
+      <div id="installPanel" hidden={() => !panel().showInstall}>
         <button
           id="installApp"
-          hidden={!props.canInstall}
+          hidden={() => !panel().canInstall}
           class="primary"
-          onClick={actions.install}
+          on:click={() => actions().install()}
         >
-          <svg class="i">
-            <use href="#installIcon" />
-          </svg>
+          <svg:svg class="i">
+            <svg:use href="#installIcon" />
+          </svg:svg>
           Установить Panel
         </button>
-        <details hidden={props.canInstall}>
+        <details hidden={() => panel().canInstall}>
           <summary>Как установить Panel</summary>
-          <p id="installHelp">{props.help}</p>
+          <p id="installHelp">{() => panel().help}</p>
         </details>
       </div>
     </>
   );
 }
 
-function DownloadPanel({ panel, smart }: { panel: PanelProps; smart?: SmartControls }) {
+function createPanel(dialog: HTMLDialogElement, initial: PanelProps, controls?: SmartControls) {
   // Очередь арок сообщает о ходе работы и при закрытом диалоге.
-  // При смене одного статуса сохраняем прежний список и раскрытые разделы.
-  const details = useMemo(() => <DownloadDetails {...panel} />, [panel]);
-  return (
+  const panel = atom(initial, 'downloads.panel');
+  const smart = atom(controls, 'downloads.smart');
+  mountPanel(
+    dialog,
     <>
       <div class="row">
         <h2 id="downloadTitle">Загрузки</h2>
-        <CloseButton onClose={panel.actions.close} />
+        <CloseButton onClose={() => panel().actions.close()} />
       </div>
       <div class="downloadBody">
         <ArcDownloads smart={smart} />
-        {details}
+        <DownloadDetails panel={panel} />
       </div>
-    </>
+    </>,
   );
+  return action((next: PanelProps, nextControls?: SmartControls) => {
+    panel.set(next);
+    smart.set(nextControls);
+  }, 'downloads.update');
 }
+
+const panels = new WeakMap<HTMLDialogElement, ReturnType<typeof createPanel>>();
 
 export function renderDownloadPanel(
   dialog: HTMLDialogElement,
   panel: PanelProps,
   smart?: SmartControls,
 ) {
-  render(<DownloadPanel panel={panel} smart={smart} />, dialog);
+  const update = panels.get(dialog);
+  // Контроллер сразу после рендера восстанавливает раскрытые разделы в новой ветке.
+  if (update) batch(() => update(panel, smart), true);
+  else panels.set(dialog, createPanel(dialog, panel, smart));
 }

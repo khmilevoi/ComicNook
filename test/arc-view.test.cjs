@@ -1,10 +1,10 @@
 const {scriptSource} = require('../tools/script-source.cjs');
-const {component} = require('./component.cjs');
+const {component, jsx} = require('./component.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {runInNewContext} = require('node:vm');
 
-const {ArcProgress} = component('arc-components');
+const {ArcProgress} = component('arc-components', {'@reatom/jsx': jsx});
 const progressModel = runInNewContext(scriptSource('arc-view') + '\narcProgress;',{
   window:{smartIsRead:book => book.finished},
   bestCopy:id => id === 'chapter' ? {page:17,last:40} : null
@@ -19,7 +19,11 @@ function arcProgress(...args) {
   assert.equal(bar.type, 'progress');
   assert.equal(label.type, 'small');
   const [icon, text] = label.props.children;
-  return {bar:bar.props, text, icon:icon && icon.props.id};
+  if (icon) {
+    assert.equal(icon.type, 'svg:svg');
+    assert.equal(icon.props.children.type, 'svg:use');
+  }
+  return {bar:bar.props, text, icon:icon && icon.props.children.props.href};
 }
 
 test('a standalone arc counts pages relative to the start of the issue',() => {
@@ -35,7 +39,7 @@ test('a standalone arc counts pages relative to the start of the issue',() => {
   const done = arcProgress(books,false,queue);
   assert.equal(done.bar.value,24);
   assert.equal(done.text,'24 из 24 стр. · 100%');
-  assert.equal(done.icon,'done');
+  assert.equal(done.icon,'#done');
 });
 
 test('only a real bookmark contributes the first page, even in a long arc',() => {
@@ -72,7 +76,7 @@ test('arc progress counts finished issues across gaps and updates after completi
   books[1].finished = true;
   const completed = arcProgress(books);
   assert.equal(completed.text,'3 из 3 · 100%');
-  assert.equal(completed.icon,'done');
+  assert.equal(completed.icon,'#done');
 });
 
 test('arc progress omits empty lists and reserves 100% for completion',() => {

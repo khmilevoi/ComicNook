@@ -44,6 +44,8 @@ export async function buildPanel(directory) {
       configFile: false,
       publicDir: false,
       logLevel: 'warn',
+      // Reatom JSX использует пространства имён on:click, attr:href и svg:svg.
+      oxc: { jsx: { runtime: 'classic', pragma: 'jsx.h', pragmaFrag: 'jsx.hf', throwIfNamespace: false } },
       define: { module: 'undefined' },
       plugins: [
         {

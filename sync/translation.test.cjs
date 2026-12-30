@@ -7,7 +7,7 @@ const {join} = require('node:path');
 const {setTimeout:pause} = require('node:timers/promises');
 const server = require('./server.cjs');
 
-async function setup(t,run,withKeyFile=false,detect) {
+async function setup(t,run,withKeyFile=false,detect,scheduleResume) {
   const dir = mkdtempSync(join(tmpdir(),'panel-translation-'));
   const catalog = join(dir,'index.json');
   const keyFile = withKeyFile ? join(dir,'mock-secret') : undefined;
@@ -24,7 +24,7 @@ async function setup(t,run,withKeyFile=false,detect) {
   t.after(async()=>{ await close();rmSync(dir,{recursive:true,force:true}); });
   const restart = async()=>{
     await close();
-    api = server(':memory:',catalog,{dir:run||detect?join(dir,'cache'):null,run,keyFile,detect});
+    api = server(':memory:',catalog,{dir:run||detect?join(dir,'cache'):null,run,keyFile,detect,scheduleResume});
     await new Promise(resolve=>api.listen(0,'127.0.0.1',resolve));
   };
   await restart();
@@ -51,13 +51,182 @@ async function setup(t,run,withKeyFile=false,detect) {
     }
     assert.fail('Detection did not settle');
   };
-  return {get,post,restart,wait,source,keyFile,geometry,ready};
+  return {get,post,restart,wait,source,keyFile,geometry,ready,dir};
 }
 
 function saveGeometry(input,out,dialogues) {
   const sha256 = createHash('sha256').update(readFileSync(input)).digest('hex');
   writeFileSync(out,JSON.stringify({sha256,dialogues}));
 }
+
+const picture = n=>Buffer.from([255,216,n,255,217]);
+const sha = bytes=>createHash('sha256').update(bytes).digest('hex');
+function publish(testBook,n,bytes,dialogues=[]) {
+  const {dir,source} = testBook;
+  const location = join(dir,'cache','reviewed','book');
+  mkdirSync(location,{recursive:true});
+  const revision = sha(bytes);
+  const output = join(location,revision+'.jpg');
+  const manifest = join(location,'manifest.json');
+  const row = {source:sha(readFileSync(source(n))),revision,dialogues};
+  writeFileSync(output,bytes);
+  writeFileSync(manifest,JSON.stringify({id:'book',pages:{[n]:row}}));
+  return {output,manifest,row,revision};
+}
+
+test('reviewed pages, metadata and revisions remain available without a key or a worker',async t=>{
+  let calls = 0;
+  const book = await setup(t,null,false,async()=>{calls++;});
+  const {source,get,geometry,post,restart} = book;
+  const box = {x:.1,y:.3,w:.1,h:.2,bubble:{x:.08,y:.19,w:.15,h:.4}};
+  writeFileSync(source(1),picture(1));
+  writeFileSync(source(3),picture(1));
+  const {revision} = publish(book,1,picture(11),[{...box,text:'private'}]);
+  const status = {ready:[1],failed:[],pending:[],revisions:{1:revision}};
+  const batch = await get('?ids=book,other');
+  assert.equal(batch.headers.get('x-panel-translation'),'disabled');
+  assert.deepEqual((await batch.json()).book,status);
+  assert.deepEqual(await (await get()).json(),status);
+  assert.deepEqual(await (await post({pages:[1],intent:'reading'})).json(),status);
+  assert.deepEqual(await (await geometry(1)).json(),{dialogues:[box]});
+  for (const response of [await post({page:1,retry:true}),await get('/book/1.jpg?revision='+revision)]) {
+    assert.equal(response.status,200);
+    assert.equal(response.headers.get('cache-control'),'no-store');
+    assert.deepEqual(JSON.parse(response.headers.get('x-panel-dialogues')),[box]);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()),picture(11));
+  }
+  assert.equal((await get('/book/1.jpg?revision='+sha('wrong'))).status,404);
+  assert.equal((await post({page:3})).status,503);
+  await restart();
+  assert.deepEqual(await (await get()).json(),status);
+  assert.equal(calls,0);
+});
+
+test('reviewed files shadow a paid result without mutating it and invalidate on changes',async t=>{
+  let calls = 0;
+  const book = await setup(t,async(_,out)=>{calls++;writeFileSync(out,'old');});
+  const {source,get,post,wait,geometry} = book;
+  writeFileSync(source(1),picture(1));
+  await post({page:1});
+  await wait({ready:[1]});
+  const first = publish(book,1,picture(11));
+  await wait({ready:[1],revisions:{1:first.revision}});
+  const {revision,output,manifest,row} = publish(book,1,picture(12));
+  await wait({ready:[1],revisions:{1:revision}});
+  assert.deepEqual(await (await geometry(1)).json(),{dialogues:[]});
+  assert.deepEqual(await (await post({pages:[1,2],intent:'smart'})).json(),
+    {ready:[1],pending:[2],failed:[],revisions:{1:revision}});
+  const old = {ready:[1,2]};
+  await wait({...old,revisions:{1:revision}});
+  writeFileSync(output,picture(13));
+  await wait(old);
+  assert.equal(await (await get('/book/1.jpg')).text(),'old');
+  writeFileSync(output,picture(12));
+  await wait({...old,revisions:{1:revision}});
+  writeFileSync(source(1),picture(2));
+  await wait({ready:[2]});
+  assert.equal((await get('/book/1.jpg')).status,404);
+  writeFileSync(source(1),picture(1));
+  await wait({...old,revisions:{1:revision}});
+  for (const invalid of ['{',JSON.stringify({id:'other',pages:{1:row}}),
+    JSON.stringify({id:'book',pages:{1:{...row,revision:'../invalid'}}}),
+    JSON.stringify({id:'book',pages:{1:{...row,dialogues:[{x:0,y:0,w:4,h:1}]}}})]) {
+    writeFileSync(manifest,invalid);
+    await wait({ready:[2]});
+  }
+  assert.equal(calls,2);
+});
+
+test('publication also protects queued translations accepted before the editorial release',async t=>{
+  const first = Promise.withResolvers(), release = Promise.withResolvers();
+  let calls = 0;
+  const book = await setup(t,async(_,out)=>{
+    calls++;
+    first.resolve();
+    await release.promise;
+    writeFileSync(out,'paid');
+  });
+  writeFileSync(book.source(2),picture(2));
+  await book.post({pages:[1,2],intent:'reading'});
+  await first.promise;
+  let revision;
+  try { ({revision} = publish(book,2,picture(12))); }
+  finally { release.resolve(); }
+  await book.wait({ready:[1,2],revisions:{2:revision}});
+  await book.post({page:3});
+  await book.wait({ready:[1,2,3],revisions:{2:revision}});
+  assert.equal(calls,1);
+});
+
+test('manual refinement reuses the CPU slot, publishes a revision and preserves it on failure',async t=>{
+  const dir = mkdtempSync(join(tmpdir(),'panel-refine-'));
+  const id = 'book', input = join(dir,id,'1.jpg');
+  mkdirSync(join(dir,id));
+  writeFileSync(input,'source');
+  const hash = data=>createHash('sha256').update(data).digest('hex');
+  const page = {id,page:1,sha256:hash('source')};
+  const box = {x:.1,y:.3,w:.4,h:.2};
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const calls = [];
+  let failure;
+  const api = require('./translation.cjs')(join(dir,'index.json'),()=>new Map([[id,1]]),{
+    dir:join(dir,'cache'),
+    async run(source,out,signal,detailed=false) {
+      calls.push(detailed);
+      if (!detailed) {
+        started.resolve();
+        await release.promise;
+        saveGeometry(source,out.replace(/\.jpg$/,'.geometry.json'),[]);
+        writeFileSync(out,'old');
+        return;
+      }
+      writeFileSync(out.replace(/\.jpg$/,'.geometry.json'),JSON.stringify({
+        sha256:page.sha256,recognized:1,dialogues:[{...box,text:'private'}]
+      }));
+      writeFileSync(out+'.dialogues.json',JSON.stringify({sha256:hash('new'),translated:1,dialogues:[box]}));
+      writeFileSync(out,'new');
+      if (failure) throw Error(failure);
+    },
+    async detect(source,out,signal,detailed) {
+      assert.equal(detailed,true);
+      saveGeometry(source,out,[]);
+    }
+  });
+  t.after(()=>{api.close();rmSync(dir,{recursive:true,force:true});});
+  const request = async (url,body)=>{
+    const res = {
+      setHeader(){},writeHead(status){this.status=status;return this;},
+      end(data){this.data=Buffer.isBuffer(data)?data.toString():JSON.parse(data);}
+    };
+    await api.handle({method:body?'POST':'GET',url:'/api/translation'+url},res,body);
+    return res.data;
+  };
+  await request('',{id,page:1});
+  await started.promise;
+  const one = api.refine(page), two = api.refine(page);
+  assert.equal(one,two);
+  assert.deepEqual(calls,[false]);
+  release.resolve();
+  const result = await one;
+  assert.deepEqual(result.before,{dialogues:[],revision:hash('old')});
+  assert.deepEqual(result.after,{dialogues:[box],revision:hash('new'),recognized:1,translated:1});
+  assert.deepEqual(calls,[false,true]);
+  assert.deepEqual((await request('/book')).revisions,{1:hash('new')});
+  assert.equal(await request('/book/1.jpg?revision='+hash('new')),'new');
+  assert.deepEqual(await request('/dialogues',{id,page:1}),{dialogues:[box]});
+  failure = 'sensitive details';
+  const failed = await api.refine(page);
+  assert.equal(failed.error,'processing');
+  assert.equal(failed.after.revision,null);
+  assert.equal(await request('/book/1.jpg'),'new');
+  await request('',{id,paused:true});
+  const paused = await api.refine(page);
+  assert.equal(paused.error,'paused');
+  assert.deepEqual(paused.after.dialogues,[]);
+  assert.deepEqual(await request('/dialogues',{id,page:1}),{dialogues:[]});
+  await assert.rejects(api.refine({...page,sha256:hash('stale')}));
+  assert.deepEqual(calls,[false,true,true]);
+});
 
 test('standalone detection is keyless, coalesced and cached by original content only',async t=>{
   const box = {x:.2,y:.2,w:.1,h:.1,bubble:{x:.1,y:.1,w:.4,h:.3}};
@@ -313,6 +482,53 @@ test('concurrent requests, overlapping pages and identical copies share durable 
   assert.equal(calls,3);
 });
 
+test('a book pause survives restart, drains the current page and lets other books run',async t=>{
+  const started = Promise.withResolvers(),release = Promise.withResolvers(),calls=[];
+  const {post,get,restart,source,wait,ready,dir} = await setup(t,async(input,out)=>{
+    calls.push(input);
+    started.resolve();
+    await release.promise;
+    writeFileSync(out,'result');
+  },false,async(input,out)=>saveGeometry(input,out,[]));
+  const other = join(dir,'other');
+  mkdirSync(other);
+  writeFileSync(join(other,'1.jpg'),'other');
+  await post({pages:[1,2],intent:'smart'});
+  await started.promise;
+  try {
+    await post({page:2});
+    const paused = {paused:true,pending:[1,2],ready:[],failed:[]};
+    assert.deepEqual(await (await post({paused:true})).json(),paused);
+    assert.deepEqual(await (await post({paused:true})).json(),paused);
+    for (const body of [{page:2,retry:true},{pages:[3],intent:'smart'},
+      {pages:[2],priority:2,intent:'reading'}]) {
+      const response = await post(body);
+      assert.equal(response.status,409);
+      assert.deepEqual(await response.json(),{status:'paused',paused:true});
+    }
+    await post({id:'other',pages:[1],intent:'smart'});
+  } finally {release.resolve();}
+  assert.equal((await ready(2)).status,200);
+  for (let i=0;i<100;i++) {
+    if ((await (await get('/other')).json()).ready.length) break;
+    await pause(15);
+  }
+  assert.equal(await (await get('/other/1.jpg')).text(),'result');
+  assert.deepEqual(calls,[source(1),join(other,'1.jpg')]);
+  await restart();
+  const paused = {paused:true,pending:[2],ready:[1],failed:[]};
+  assert.deepEqual(await (await get()).json(),paused);
+  assert.deepEqual((await (await get('?ids=book,other')).json()).book,paused);
+  assert.equal(await (await get('/book/1.jpg')).text(),'result');
+  for (const body of [{paused:0},{paused:'false'},{paused:false,page:3},{paused:false,retry:true}]) {
+    assert.equal((await post(body)).status,400);
+  }
+  assert.deepEqual(await (await get()).json(),paused);
+  assert.deepEqual(await (await post({paused:false})).json(),{pending:[2],ready:[1],failed:[]});
+  await wait({ready:[1,2]});
+  assert.deepEqual(calls,[source(1),join(other,'1.jpg'),source(2)]);
+});
+
 test('restart resumes queued work but never repeats an interrupted charge',async t=>{
   const started = Promise.withResolvers();
   let calls = 0;
@@ -331,6 +547,56 @@ test('restart resumes queued work but never repeats an interrupted charge',async
   await post({page:1,retry:true});
   await wait({ready:[1,2]});
   assert.equal(calls,3);
+});
+
+test('provider outage pauses only translations and never replays a claimed page',async t=>{
+  const timer = Promise.withResolvers(),calls=[];
+  const {post,get,wait,ready,restart,source} = await setup(t,async(input,out)=>{
+    calls.push(input);
+    if (calls.length===1) throw Error('unavailable');
+    writeFileSync(out,'result');
+  },false,async(input,out)=>saveGeometry(input,out,[]),(resume,ms)=>{
+    timer.resolve({resume,ms});
+    return resume;
+  });
+  await post({pages:[1,2,3],intent:'smart'});
+  const {resume,ms} = await timer.promise;
+  assert.equal(ms,30000);
+  await post({pages:[1,2,3],priority:2,intent:'reading'});
+  assert.equal((await ready(2)).status,200);
+  assert.deepEqual(await (await get()).json(),{ready:[],failed:[1],pending:[2,3]});
+  assert.deepEqual(calls,[source(1)]);
+  resume();
+  // Page 3 has the same source hash as page 1. Its paid call is still guarded.
+  await wait({ready:[2],failed:[1,3]});
+  await restart();
+  assert.deepEqual(await (await post({page:1})).json(),{status:'failed',error:'unavailable'});
+  assert.deepEqual(calls,[source(1),source(2)]);
+  await post({page:1,retry:true});
+  await wait({ready:[1,2],failed:[3]});
+  assert.deepEqual(calls,[source(1),source(2),source(1)]);
+});
+
+test('consecutive outages use capped backoff and success resets the delay',async t=>{
+  let timer=Promise.withResolvers(),calls=0;
+  const {post,source,wait} = await setup(t,async(_,out)=>{
+    if (++calls===7) writeFileSync(out,'result');
+    else throw Error('unavailable');
+  },false,undefined,(resume,ms)=>{
+    timer.resolve({resume,ms});
+    return resume;
+  });
+  for (const seconds of [30,60,120,240,300,300,30]) {
+    writeFileSync(source(1),'distinct page '+calls);
+    if (calls===6) await post({pages:[2,1],intent:'smart'});
+    else await post({page:1});
+    const {resume,ms} = await timer.promise;
+    assert.equal(ms,seconds*1000);
+    timer=Promise.withResolvers();
+    resume();
+  }
+  await wait({ready:[2],failed:[1]});
+  assert.equal(calls,8);
 });
 
 for (const error of ['quota','auth']) {

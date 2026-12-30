@@ -1,4 +1,5 @@
 import { readingOrder } from './order.js';
+import { issueOnlyIds } from './book-arcs.js';
 import { SERIES } from './issues.js';
 import { bestCopy, chapterURL, chaptersByBook, editionActions, marvelURL, showContents, volumeFor } from './editions.js';
 import { clearSavedFilter, localBooksForShelf, rememberIssue, savedOnly, shelfArt, showResume, volumeFocus, volumeSummary } from './shelf.js';
@@ -124,6 +125,14 @@ function artwork(book) {
   }
   return frame;
 }
+function coverProgress(current,total) {
+  const progress = make('span','progress');
+  progress.setAttribute('aria-hidden','true');
+  const fill = make('span');
+  fill.style.width = 100 * current / total + '%';
+  progress.append(fill);
+  return progress;
+}
 function showIssueProgress(link,image,book,copy,queue) {
   if (book.read) return;
   // An arc can keep its own place even after another issue in this volume was opened.
@@ -133,18 +142,16 @@ function showIssueProgress(link,image,book,copy,queue) {
   if (!page || page < copy.page || page >= copy.last) return;
   const current = page - copy.page + 1;
   const total = copy.last - copy.page + 1;
-  const badge = make('span','issueProgress');
-  badge.setAttribute('aria-hidden','true');
-  badge.append(make('span','','Читаю · '),current + '/' + total);
-  badge.style.setProperty('--completed',100 * current / total + '%');
-  image.append(badge);
+  const progress = coverProgress(current,total);
+  progress.classList.add('issueProgress');
+  image.append(progress);
   link.setAttribute('aria-label',link.getAttribute('aria-label') + ' · Читаю · Страница ' + current + ' из ' + total);
 }
 function card(book) {
   const article = make('article');
   const copy = !book.local && bestCopy(book.id);
   const queue = copy && activeQueueForIssue(book);
-  const localIssue = series === localTab && copy;
+  const localIssue = (series === localTab || book.localIssue) && copy;
   const volume = book.local && volumeFor.get(book.id);
   const link = make(volume ? 'button' : 'a','book');
   if (volume) {
@@ -177,13 +184,7 @@ function card(book) {
     image.append(coverStatus('onBoard','server','На плате'));
   }
   if (copy) showIssueProgress(link,image,book,copy,queue);
-  if (book.local && book.opened) {
-    const progress = make('span','progress');
-    const fill = make('span');
-    fill.style.width = 100 * book.page / book.pages + '%';
-    progress.append(fill);
-    image.append(progress);
-  }
+  if (book.local && book.opened) image.append(coverProgress(book.page,book.pages));
   if (book.fav || book.read) {
     const flags = make('span','flags');
     if (book.fav) flags.append(icon('heart','liked'));
@@ -213,17 +214,12 @@ function card(book) {
 }
 
 let group = 'all', series = '';
-const doomTab = make('button');
-doomTab.append(icon('bolt'),'Думсдей');
-doomTab.dataset.series = '';
-doomTab.onclick = () => { resetFilters(false); render(); window.PanelSmart?.refresh(); };
-$('.series').append(doomTab);
+const arcsTab = make('button');
+arcsTab.append(icon('bolt'),'Арки');
+arcsTab.dataset.series = '';
+arcsTab.onclick = () => { resetFilters(); render(); window.PanelSmart?.refresh(); };
+$('.series').append(arcsTab);
 const byName = new Intl.Collator('ru', {numeric:true,sensitivity:'base'});
-function isMatch(book, text) {
-  const aliases = russian.filter(([re]) => re.test(book.title)).map(([,word])=>word);
-  const line = [book.title,book.id,book.chapter,book.year, ...aliases].join(' ').toLowerCase();
-  return text.split(/\s+/).every(word => line.includes(word));
-}
 function resetFilters(resetPath = true) {
   if (resetPath) resetArcs();
   clearSavedFilter();
@@ -245,12 +241,10 @@ function render() {
   const issues = onPi && state.shelfMode === 'issues';
   const volumesView = onPi && !issues;
   $('#localShelf').hidden = !onPi;
-  $('[data-filter="all"]').textContent = volumesView ? 'Все тома' : 'Все выпуски';
-  $('#query').placeholder = onPi ? 'Поиск по названию или номеру' : 'Поиск по библиотеке';
-  $('#shelf').setAttribute('aria-label',volumesView ? 'Тома' : 'Выпуски');
+  $('#query').placeholder = onPi ? 'Поиск по названию или номеру' : 'Поиск по аркам и выпускам';
   const source = onPi ? localBooksForShelf(query,issues) : state.books;
   const recent = onPi && !query && !savedOnly && group === 'all' && localBooks.filter(b =>
-    b.opened && b.page < b.pages && !b.read &&
+    (issues || !issueOnlyIds.has(b.id)) && b.opened && b.page < b.pages && !b.read &&
     (!window.PanelDownloads?.offline || window.PanelOffline?.has(b.id,b.page)))
     .sort((a,b) => b.opened - a.opened)[0];
   const recentIssue = recent && chaptersByBook.get(recent.id)?.find(({source}) =>
@@ -258,24 +252,24 @@ function render() {
   $('.resuming').hidden = !recent || !!recentIssue && window.PanelArcs.queues().some(arc =>
     !arc.done && arc.books.some(issue => String(issue.id) === String(recentIssue.id)));
   if (recent) showResume(recent);
-  const filtered = onPi ? source : source.filter(b =>
-    (group === 'all' || b[group]) && (!query || isMatch(b,query)));
-  const {books,folders,count} = renderArcs(filtered, onPi ? (issues ? 'local' : '') : 'doom',
-    !!query || savedOnly || group !== 'all');
-  if (!onPi && state.order === 'default') books.sort((a,b) => (a.position ?? Infinity) - (b.position ?? Infinity));
+  const {books,cards,count} = renderArcs(source,onPi ? (issues ? 'local' : '') : 'catalog',
+    query,group,savedOnly);
+  $('[data-filter="all"]').textContent = volumesView ? 'Все тома' :
+    cards ? ($('#arcView').hidden ? 'Все арки' : 'Все ветки') : 'Все выпуски';
   if (state.order === 'name') books.sort((a,b) => byName.compare(a.title,b.title));
   if (state.order === 'recent') books.sort((a,b) => (b.opened||0) - (a.opened||0));
   if (state.order === 'new') books.reverse();
   $('#total').textContent = count ?? books.length;
   const shelf = $('#shelf');
   shelf.classList.toggle('list', state.view === 'list');
-  shelf.replaceChildren(...books.map(card));
+  shelf.setAttribute('aria-label',volumesView ? 'Тома' : cards ? 'Арки' : 'Выпуски');
+  shelf.replaceChildren(...(cards || books.map(card)));
   window.PanelDownloads?.markShelf();
-  shelf.hidden = !books.length;
-  $('.empty').hidden = !!books.length || folders;
-  if (!books.length && !folders) {
+  shelf.hidden = !shelf.childElementCount;
+  $('.empty').hidden = !shelf.hidden;
+  if (shelf.hidden) {
     let title = 'Ничего не найдено', hint = 'Попробуй другое название или сбрось фильтры.';
-    const emptyLibrary = !onPi && !source.length;
+    const emptyLibrary = !onPi && !source.length && !localBooks.length;
     if (emptyLibrary) {
       title = 'Библиотека пуста';
       hint = 'Добавь первый выпуск по ссылке Marvel или его ID.';
@@ -288,7 +282,7 @@ function render() {
     }
     $('.empty h2').textContent = title;
     $('.empty p').textContent = hint;
-    $('.empty button').textContent = emptyLibrary ? 'Добавить выпуск' : volumesView ? 'Показать все тома' : 'Показать все выпуски';
+    $('.empty button').textContent = emptyLibrary ? 'Добавить выпуск' : volumesView ? 'Показать все тома' : cards ? 'Показать все арки' : 'Показать все выпуски';
     $('.empty button').onclick = () => {resetFilters(); if (onPi) series = localTab; render(); if (emptyLibrary) edit();};
   }
 }

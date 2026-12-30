@@ -20,6 +20,11 @@ function library(translate = false) {
         const body = JSON.parse(options.body);
         assert.equal(options.headers['X-Panel'],'1');
         posts.push(body);
+        if (typeof body.paused === 'boolean') {
+          data.paused=body.paused;
+          return Response.json(data);
+        }
+        if (data.paused) return Response.json({status:'paused',paused:true},{status:409});
         if (body.page) return Response.json({status:'queued'},{status:202});
         for (const n of body.pages) {
           data.pending.push(n);
@@ -29,7 +34,7 @@ function library(translate = false) {
       return Response.json(data);
     }
   };
-  return {api:create(store,env),env,item,requests,posts,data,saved};
+  return {api:create(store,env),env,item,requests,posts,data,saved,store};
 }
 
 test('old and unmarked downloads only GET existing translations and resume on reconnect',async () => {
@@ -45,6 +50,29 @@ test('old and unmarked downloads only GET existing translations and resume on re
   await api.sync();
   assert.deepEqual([...saved],[1,3]);
   assert.equal(requests.filter(path=>path.endsWith('1.jpg')).length,1);
+  assert.deepEqual(posts,[]);
+});
+
+test('редакционная версия заменяет старые переводы после восстановления сети без повторного заказа',async () => {
+  const {api,env,requests,posts,data,saved,store,item} = library();
+  const revisions = new Map([[1,'1'.repeat(64)]]);
+  item.ru = item.total = item.done = item.last = 2;
+  item.smart = true;
+  item.issueId = 'issue';
+  env.PanelSmart = {windowIds:()=>new Set(['issue'])};
+  saved.add(1);
+  saved.add(2);
+  Object.assign(data,{ready:[1,2],pending:[],failed:[],revisions:{1:'1'.repeat(64),2:'2'.repeat(64)}});
+  store.translationRevision = (_,n) => revisions.get(n);
+  store.storeTranslation = async (_,n,response,hash) => { revisions.set(n,hash); };
+  env.navigator.onLine=false;
+  await api.sync();
+  assert.deepEqual(requests,[]);
+  env.navigator.onLine=true;
+  await api.sync();
+  await api.sync();
+  assert.deepEqual(requests,['/api/translation?ids=book','/api/translation/book/2.jpg?revision='+data.revisions[2]]);
+  assert.equal(revisions.get(2),data.revisions[2]);
   assert.deepEqual(posts,[]);
 });
 
@@ -179,8 +207,48 @@ test('legacy translation intent, partial downloads and pinned arcs never generat
   data.pending=[];
   data.ready.push(2,3);
   await api.sync();
-  assert.equal(api.status(item.id),'Ошибка перевода');
+  assert.equal(api.status(item.id),'Ошибка перевода на стр. 4');
   assert.equal(posts.length,0);
+});
+
+test('a smart download reports failed translations while later pages are queued without retrying',async()=>{
+  const {api,env,item,data,posts,store} = library();
+  Object.assign(item,{last:198,total:198,done:173,status:'downloading',smart:true,issueId:'1'});
+  env.PanelSmart={windowIds:()=>new Set(['1'])};
+  store.has=(_id,n)=>n<=item.done;
+  data.ready=[];
+  data.failed=Array.from({length:173},(_,i)=>173-i);
+  data.pending=Array.from({length:25},(_,i)=>174+i);
+  assert.equal(await api.sync(),8000);
+  assert.equal(api.status(item.id),'Готовим перевод · Ошибка перевода на стр. 1, 2, 3 и ещё 170');
+  data.failed.push(...data.pending);
+  data.pending=[];
+  assert.equal(await api.sync(),60000);
+  assert.equal(api.status(item.id),'Ошибка перевода на стр. 1, 2, 3 и ещё 170');
+  item.done=198;
+  item.status='ready';
+  await api.sync();
+  assert.equal(api.status(item.id),'Ошибка перевода на стр. 1, 2, 3 и ещё 195');
+  assert.deepEqual(posts,[]);
+
+});
+
+test('translation errors exclude saved pages, duplicates and other download ranges',async()=>{
+  const {api,item,data,posts,saved} = library();
+  item.first=10;
+  item.last=20;
+  item.done=item.total=11;
+  data.ready=[];
+  data.failed=[21,17,17,15,12,10,9];
+  data.pending=[8,22];
+  saved.add(15);
+  item.ru=1;
+  assert.equal(await api.sync(),60000);
+  assert.equal(api.status(item.id),'Ошибка перевода на стр. 10, 12, 17');
+  data.failed=[];
+  await api.sync();
+  assert.equal(api.status(item.id),'');
+  assert.deepEqual(posts,[]);
 });
 
 test('partial ranges fetch only existing original pages, poll when idle and stop when complete',async () => {
@@ -247,6 +315,41 @@ function reader() {
     if(timer && timer.at<=time){const {run}=timer;timer=undefined;await run();}
   }};
 }
+
+test('a paused book keeps completed translations and blocks smart and reader batches',async()=>{
+  const {api,tick,posts,env,data,item,saved}=reader();
+  Object.assign(item,{smart:true,issueId:'1'});
+  env.PanelSmart={windowIds:()=>new Set(['1'])};
+  data.paused=true;
+  await api.sync();
+  assert.equal(api.paused('book'),true);
+  assert.equal(api.paused('other'),undefined);
+  assert.deepEqual([...saved],[1]);
+  assert.equal(await api.check('book',1),'ready');
+  assert.equal(await api.check('book',3),'paused');
+  await api.smart(item,null,()=>true);
+  api.watch('book',2,{page:1,last:4},true);
+  await tick(3000);
+  assert.deepEqual(posts,[]);
+  assert.equal(await api.queue('book',2),'paused');
+  await api.setPaused('book',false);
+  await api.sync();
+  assert.equal(api.paused('book'),false);
+  assert.deepEqual(posts,[{id:'book',page:2},{id:'book',paused:false},
+    {id:'book',pages:[2],intent:'smart'}]);
+  await api.setPaused('book',true);
+  assert.equal(api.paused('book'),true);
+  assert.deepEqual(posts.at(-1),{id:'book',paused:true});
+});
+
+test('a rejected pause request does not report a stopped translation',async()=>{
+  const {api,env,item}=library();
+  await api.sync();
+  assert.equal(api.paused(item.bookId),false);
+  env.fetch=async()=>new Response(null,{status:503});
+  await assert.rejects(api.setPaused(item.bookId,true));
+  assert.equal(api.paused(item.bookId),false);
+});
 
 test('visible dwell survives same-issue turns and prioritizes the current pending page',async()=>{
   const {api,tick,posts}=reader();

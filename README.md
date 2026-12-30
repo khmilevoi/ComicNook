@@ -55,7 +55,7 @@ For a longer book, add consecutive JPEGs starting at `1.jpg` and update `pages`.
 
 In Android Chrome, open your server over HTTPS and install Panel from **Загрузки** or the browser's home screen menu. Start a branch in **По аркам** and choose a download mode.
 
-- **По три** keeps up to three unread issues per active arc. Once the final page loads and you leave the issue, Panel can remove its automatic copy and refill the queue.
+- **По пять** keeps up to five unread issues per active arc. Once the final page loads and you leave the issue, Panel can remove its automatic copy and refill the queue.
 - **Целиком** saves every available issue, including ones you have read. These copies remain until you remove them in **Загрузки**.
 
 Keep Panel open and connected to the library for automatic downloads. For a manually selected book or issue, **Можно свернуть Panel** means Chrome can handle the transfer in the background. Wait for **Скачано** before disconnecting. A paused queue needs **Продолжить** to resume.
@@ -83,7 +83,7 @@ Run `pnpm build` and serve only `public/` on a trusted network. Deploy the manif
 ### Optional services
 
 - **[Progress sync](sync/README.md)** uses a shared SQLite profile for positions in local books, favorites and read status. **Добавить → Экспорт** saves a JSON backup that may include custom covers. Comic pages stay out of the backup. Import replaces the list after confirmation.
-- **[Russian translation](translation/README.md)** sends recognized text to DeepL and consumes the configured account's character quota. Reading an issue for three seconds or using **По три** can queue translations. Manual downloads and **Целиком** alone do not request new translations. **RU 5/20** means five translated pages are available offline.
+- **[Russian translation](translation/README.md)** sends recognized text to DeepL and consumes the configured account's character quota. Reading an issue for three seconds or using **По пять** can queue translations. Manual downloads and **Целиком** alone do not request new translations. **RU 5/20** means five translated pages are available offline.
 
 Marvel links open the official site. Panel does not receive your Marvel password or subscription reading position. The browser may load cover previews from external servers. See [sources and third-party terms](CREDITS.md).
 

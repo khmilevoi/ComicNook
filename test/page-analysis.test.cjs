@@ -1,0 +1,140 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {createHash} = require('node:crypto');
+const {mkdtempSync,mkdirSync,writeFileSync,rmSync} = require('node:fs');
+const {join} = require('node:path');
+const {tmpdir} = require('node:os');
+const {DatabaseSync} = require('node:sqlite');
+const {setTimeout:wait} = require('node:timers/promises');
+const server = require('../sync/server.cjs');
+
+const original = Buffer.from([255,216,1,2,3,255,217]);
+const digest = data=>createHash('sha256').update(data).digest('hex');
+const sha256 = digest(original);
+const full = {x:0,y:0,w:1,h:1};
+const panels = [{...full,w:.4},{...full,x:.4,w:.6}];
+const dialogues = [{x:.1,y:.3,w:.1,h:.2,bubble:{x:.08,y:.19,w:.15,h:.4}}];
+const reader = {mode:'panels',step:1,russian:false,reviewed:false,panels:[full],dialogues:[]};
+const body = {id:'sample',page:1,reader};
+
+async function setup(t,gate,layoutFailure=false) {
+  const dir = mkdtempSync(join(tmpdir(),'panel-analysis-'));
+  const catalog = join(dir,'index.json'), path = join(dir,'progress.sqlite');
+  mkdirSync(join(dir,'sample'));
+  writeFileSync(join(dir,'sample','1.jpg'),original);
+  writeFileSync(catalog,JSON.stringify([{id:'sample',title:'Test',pages:2}]));
+  const calls = [];
+  const geometry = {
+    prepare(bytes,signal,detailed) {
+      calls.push(['panels',detailed]);
+      if (layoutFailure) throw Error('private worker diagnostics');
+      return {base:'A',choices:{A:[[0,0,400,1000],[400,0,1000,1000]]},proposals:[],raw:panels};
+    },
+    apply:()=>panels
+  };
+  const translation = {dir:join(dir,'ru'),async run(input,output,signal,detailed) {
+    calls.push(['translate',detailed]);
+    await gate;
+    writeFileSync(output,Buffer.concat([original,Buffer.from([calls.length])]));
+    writeFileSync(output.replace(/\.jpg$/,'.geometry.json'),JSON.stringify({sha256,dialogues}));
+  }};
+  const host = server(path,catalog,translation,{keyFile:'',geometry});
+  await new Promise(resolve=>host.listen(0,'127.0.0.1',resolve));
+  const db = new DatabaseSync(path);
+  t.after(async()=>{
+    db.close();
+    await new Promise(resolve=>host.close(resolve));
+    rmSync(dir,{recursive:true,force:true});
+  });
+  const url = 'http://127.0.0.1:'+host.address().port+'/api/';
+  const post = (data,endpoint='analysis',headers={})=>fetch(url+endpoint,{method:'POST',
+    headers:{'X-Panel':'1','Content-Type':'application/json',...headers},body:JSON.stringify(data)});
+  async function submit(data=body) {
+    const response = await post(data);
+    assert.equal(response.status,202);
+    return (await response.json()).request;
+  }
+  async function result(token) {
+    for (let i=0;i<100;i++) {
+      const response = await fetch(url+'analysis/'+token);
+      if (response.status===200) return response.json();
+      assert.equal(response.status,202);
+      await wait(10);
+    }
+    assert.fail('Manual job did not finish');
+  }
+  const rows = ()=>db.prepare('SELECT * FROM page_analysis_requests ORDER BY rowid').all();
+  return {post,submit,result,rows,calls,url,dir};
+}
+
+test('manual analysis of a reviewed translation preserves it without using either provider',async t=>{
+  const {submit,result,rows,calls,dir} = await setup(t,null);
+  const location = join(dir,'ru','reviewed','sample');
+  mkdirSync(location,{recursive:true});
+  const revision = sha256;
+  writeFileSync(join(location,revision+'.jpg'),original);
+  writeFileSync(join(location,'manifest.json'),JSON.stringify({
+    id:'sample',pages:{1:{source:sha256,revision,dialogues}}
+  }));
+  const report = await result(await submit());
+  assert.equal(report.status,'reviewed');
+  assert.equal(report.revision,revision);
+  assert.deepEqual(report.dialogues,dialogues);
+  assert.equal(rows()[0].layout_json,null);
+  assert.deepEqual(calls,[]);
+});
+
+test('one manual job per pending page, then an independent comparison for every repeat',async t=>{
+  const gate = Promise.withResolvers();
+  const {post,submit,result,rows,calls,url} = await setup(t,gate.promise);
+  const sync = await post({changes:[]},'progress');
+  assert.equal(sync.headers.get('X-Panel-Analysis'),'1');
+  assert.deepEqual(rows(),[]);
+  let token;
+  try {
+    token = await submit({...body,reader:{...reader,note:'discard'}});
+    assert.equal(await submit(),token);
+    assert.equal(rows()[0].status,'pending');
+    assert.equal((await fetch(url+'analysis/'+token)).status,202);
+  } finally { gate.resolve(); }
+  const first = await result(token);
+  assert.equal(first.status,'ready');
+  assert.deepEqual(first.panels,panels);
+  assert.deepEqual(first.dialogues,dialogues);
+  assert.equal(first.sha256,sha256);
+  assert.equal(digest(new Uint8Array(await (await fetch(url+'translation/sample/1.jpg?revision='+first.revision)).arrayBuffer())),first.revision);
+  assert.deepEqual((await result(await submit())).status,'ready');
+  const [a,b] = rows();
+  assert.equal(rows().length,2);
+  assert.deepEqual(JSON.parse(a.reader_json),reader);
+  assert.equal(a.source_sha256,sha256);
+  assert.equal(a.book_id,'sample');
+  assert.equal(a.page,1);
+  assert.ok(a.finished_at>=a.requested_at);
+  assert.deepEqual(JSON.parse(b.layout_json).before,panels);
+  assert.deepEqual(JSON.parse(b.translation_json).before,{dialogues,revision:first.revision});
+  assert.equal(calls.length,4);
+  assert.ok(calls.every(([,detailed])=>detailed));
+});
+
+test('a failed layout leaves detailed dialogue and translation results available',async t=>{
+  const {submit,result,rows} = await setup(t,null,true);
+  const report = await result(await submit());
+  assert.equal(report.status,'partial');
+  assert.deepEqual(report.dialogues,dialogues);
+  assert.ok(report.revision);
+  assert.deepEqual(JSON.parse(rows()[0].layout_json),{error:'failed'});
+});
+
+test('analysis rejects forged requests, invalid bounds and pages, never charges on missing or changed files',async t=>{
+  const {post,submit,result,rows,calls} = await setup(t);
+  assert.equal((await post(body,'analysis',{Origin:'https://example.org'})).status,403);
+  assert.equal((await post({...body,page:3})).status,400);
+  assert.equal((await post({...body,reader:{...reader,panels:[{...full,w:7}]}})).status,400);
+  assert.equal((await post({...body,id:'../sample'})).status,400);
+  assert.deepEqual(rows(),[]);
+  assert.equal((await result(await submit({...body,page:2}))).status,'failed');
+  assert.equal((await result(await submit({...body,sha256:'f'.repeat(64)}))).status,'changed');
+  assert.deepEqual(rows().map(row=>row.status),['failed','changed']);
+  assert.deepEqual(calls,[]);
+});

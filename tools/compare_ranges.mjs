@@ -7,7 +7,7 @@ import { runInNewContext } from 'node:vm';
 const read = path => readFileSync(new URL('../' + path, import.meta.url));
 const index = read('.panel-stage/library/index.json');
 const catalog = createHash('sha256').update(index).digest('hex');
-const sources = ['issues', 'order', 'extra-chapters', 'editions']
+const sources = ['issues', 'order', 'book-arcs', 'extra-chapters', 'editions']
   .map(scriptSource).join('\n');
 const ranges = runInNewContext(sources + `
   const defaults = readingOrder(SERIES);

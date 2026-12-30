@@ -63,7 +63,7 @@ def fit_text(draw, text, font, width, height):
 
 
 class ComicPage:
-    def __init__(self, path, *, detect_only=False):
+    def __init__(self, path, *, detect_only=False, refine=None):
         with Image.open(path) as source:
             if source.format != "JPEG" or source.width * source.height > 32_000_000:
                 raise ValueError("Invalid source page")
@@ -75,7 +75,7 @@ class ComicPage:
         local_models(detect_only)
         detector = RTDetrV2ONNXDetection()
         detector.initialize()
-        blocks = detector.detect(self.image)
+        blocks = refine(self.image, detector.detect) if refine else detector.detect(self.image)
         ocr = PPOCRv5Engine()
         ocr.initialize(lang="en")
         self.blocks = []
@@ -137,6 +137,7 @@ class ComicPage:
                     clean[max(y, y1-2):min(bottom, y2+3), max(x, x1-2):min(right, x2+3)] = bg
             wrapped, face, dx, dy = layout
             labels.append(((x+w/2-dx, y+h/2-dy), wrapped, face, dark, free))
+        self.rendered_count = len(labels)
         result = Image.fromarray(clean)
         draw = ImageDraw.Draw(result)
         for pos, text, face, dark, outline in labels:

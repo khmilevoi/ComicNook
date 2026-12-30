@@ -1,4 +1,5 @@
 import { extraChapters } from './extra-chapters.js';
+import { wholeBookIds, issueOnlyIds, connectBookArcs } from './book-arcs.js';
 import { $, icon, make } from './dom.js';
 import { byName, defaults, group, localBooks, validID } from './app.js';
 import { openShelfIssue } from './shelf.js';
@@ -78,17 +79,48 @@ const extraAliases = new Map([
 ]);
 const shelfOrder = [...volumes.filter(v => v.index), ...volumes.filter(v => !v.index)];
 const marvelURL = id => 'https://www.marvelcomicsapp.com/viewer/' + id;
-const mediaType = id => collectedLabels[id] ?? ({
+const editionSlots = new Map();
+const mediaType = id => editionSlots.get(id)?.labels.get(id) ?? (issueOnlyIds.has(id) ? 'Выпуск' : collectedLabels[id] ?? ({
   'secret-wars':'PDF','secret-wars-tpb':'CBR',
   'new-avengers-vol-1':'New Avengers · Том 1',
   'new-avengers-vol-2':'New Avengers · Том 2'
-}[id] || 'Сборник');
+}[id] || 'Сборник'));
 const mostRecent = books => books.reduce((a,b) => !a || b.opened > a.opened ? b : a, null);
+
+// Каждое издание хранит собственные страницы, закладку и отметки. В очередь
+// и на полку попадает ровно один вариант каждой позиции в арке.
+function selectedCopy(slot,filter = 'all') {
+  const matches = slot.copies.filter(book => filter === 'all' || book[filter]);
+  const copies = matches.length ? matches : slot.copies;
+  const chosen = copies.find(book => book.id === slot.selected);
+  const downloads = globalThis.PanelDownloads;
+  if (chosen && (!downloads?.offline || downloads.saved(chosen.id,1,chosen.pages))) return chosen;
+  return preferredBook(copies);
+}
+
+function chooseCopy(book) {
+  const slot = editionSlots.get(book.id);
+  if (!slot || slot.selected === book.id) return;
+  slot.selected = book.id;
+  try { localStorage.setItem(slot.key,book.id); } catch {}
+  window.dispatchEvent(new Event('panel:arcs'));
+  window.PanelSmart?.refresh();
+}
 
 function connectEditions() {
   volumeFor.clear();
   pagesForIssue.clear();
   chaptersByBook.clear();
+  editionSlots.clear();
+  const manual = new Set(volumes.flatMap(volume => volume.files));
+  const alternatives = connectBookArcs(localBooks.filter(book =>
+    book.arc && !manual.has(book.id) && !Object.hasOwn(chapterExtras,book.id)));
+  for (const {key,copies} of alternatives) {
+    const labels = new Map(copies.map(book => [book.id,book.arc.edition || book.title]));
+    const slot = {key:'panel-edition-v1:'+key,copies,labels};
+    try { slot.selected = localStorage.getItem(slot.key); } catch {}
+    for (const book of copies) editionSlots.set(book.id,slot);
+  }
   for (const volume of volumes) {
     volume.copies = volume.files.map(id => localBooks.find(b => b.id === id)).filter(Boolean);
     if (!volume.copies.length) continue;
@@ -138,7 +170,8 @@ function connectEditions() {
       const source = pagesForIssue.get(String(issue.id))?.find(s => s.book === book);
       return source ? [{issue,source}] : [];
     });
-    for (const [page,title,end] of chapterExtras[book.id] || []) {
+    const entries = wholeBookIds.has(book.id) ? [[1,book.title]] : chapterExtras[book.id] || [];
+    for (const [page,title,end] of entries) {
       if (!Number.isInteger(page) || page < 1 || page > book.pages || !title ||
           chapters.some(c => c.source.page === page) ||
           (end != null && (!Number.isInteger(end) || end < page))) continue;
@@ -160,10 +193,12 @@ function connectEditions() {
       previous.last = Math.min(previous.last,chapters[i].source.page-1);
     }
     chaptersByBook.set(book.id,chapters);
+    if (issueOnlyIds.has(book.id)) continue;
     const issues = issuesInBook(book);
     const caption = volume?.series && !issues.some(i => i.localIssue) ?
       volume.caption : 'Оглавление · '+chapters.length;
-    volumeFor.set(book.id,{files:[book.id],copies:[book],...volume,issues,caption});
+    const copies = editionSlots.get(book.id)?.copies || [book];
+    volumeFor.set(book.id,{files:copies.map(copy => copy.id),copies,...volume,issues,caption});
   }
 }
 
@@ -177,6 +212,8 @@ function standaloneBooks() {
 function libraryIssues() {
   const unique = new Map();
   const add = book => {
+    const slot = editionSlots.get(book.id);
+    if (slot && selectedCopy(slot) !== book) return;
     for (const issue of issuesInBook(book)) unique.set(String(issue.id),issue);
   };
   for (const volume of shelfOrder) volume.copies?.forEach(add);
@@ -200,7 +237,12 @@ function shelfVolumes() {
     book.position = preferred.length - volumes.length;
     preferred.push(book);
   }
-  return [...preferred,...standaloneBooks()];
+  // Не скрываем единственную карточку, если выпуск не удалось сопоставить.
+  return [...preferred,...standaloneBooks().filter(book => {
+    const slot = editionSlots.get(book.id);
+    if (slot && selectedCopy(slot,group) !== book) return false;
+    return !issueOnlyIds.has(book.id) || !chaptersByBook.has(book.id);
+  })];
 }
 
 function bestCopy(id) {
@@ -215,6 +257,10 @@ function bestCopy(id) {
   }
   const preferred = mostRecent(entries.map(c => c.book));
   return entries.find(c => c.book === preferred);
+}
+function wholeBookForIssue(id) {
+  const book = pagesForIssue.get(String(id))?.[0]?.book;
+  return book && wholeBookIds.has(book.id) ? book : null;
 }
 function chapterURL({book,page,last}, resume = true) {
   const n = resume && book.opened && book.page >= page && book.page <= last ? book.page : page;
@@ -283,7 +329,7 @@ function editionActions(book,dialog) {
   const resume = href !== chapterURL(main,false);
   area.append(sourceLink(resume ? 'Продолжить выпуск' : 'Читать выпуск',href,dialog));
   window.PanelDownloads?.action(area,dialog,book,main);
-  area.append(volumeLink(main.book,dialog,book.id));
+  if (volumeFor.has(main.book.id)) area.append(volumeLink(main.book,dialog,book.id));
   const others = pagesForIssue.get(String(book.id)).filter(copy => copy !== main);
   if (others.length) {
     const menu = alternateMenu();
@@ -331,7 +377,10 @@ function showContents(book,focusIssueId) {
     const menu = alternateMenu();
     for (const other of volume.copies.filter(c => c !== book)) {
       const btn = make('button','action',mediaType(other.id)+' · '+other.pages+' стр.');
-      btn.onclick = () => showContents(other,focusIssueId);
+      btn.onclick = () => {
+        chooseCopy(other);
+        showContents(other,focusIssueId);
+      };
       menu.append(btn);
     }
     copies.append(menu);
@@ -415,4 +464,4 @@ function chapterWord(n) {
     n%10 >= 2 && n%10 <= 4 && (n%100 < 12 || n%100 > 14) ? 'главы' : 'глав';
 }
 
-export { bestCopy, chapterURL, chaptersByBook, connectEditions, editionActions, issuesInBook, libraryIssues, marvelURL, mediaType, mostRecent, pagesForIssue, preferredBook, shelfVolumes, showContents, volumeFor };
+export { bestCopy, chapterURL, chaptersByBook, chooseCopy, connectEditions, editionActions, editionSlots, issuesInBook, libraryIssues, marvelURL, mediaType, mostRecent, pagesForIssue, preferredBook, shelfVolumes, showContents, volumeFor, wholeBookForIssue };

@@ -27,19 +27,21 @@ def atomic_write(path, data):
         temp.unlink(missing_ok=True)
 
 
-def payload(texts):
+def payload(texts, context=None):
     body = {"source_lang": "EN", "target_lang": "RU", "text": texts}
+    if context:
+        body["context"] = context
     return json.dumps(body, ensure_ascii=False).encode("utf-8")
 
 
-def batches(texts):
+def batches(texts, context=None):
     batch = []
     for text in texts:
-        if len(batch) == 50 or len(payload(batch + [text])) > 128 * 1024:
+        if len(batch) == 50 or len(payload(batch + [text], context)) > 128 * 1024:
             if batch:
                 yield batch
             batch = []
-        if len(payload([text])) > 128 * 1024:
+        if len(payload([text], context)) > 128 * 1024:
             raise WorkerError("too_large")
         batch.append(text)
     if batch:
@@ -76,12 +78,12 @@ def request_translation(body, key):
         time.sleep(int(delay) if delay else 2**attempt + random.random())
 
 
-def translate(texts, key, cache):
+def translate(texts, key, cache, context=None):
     # Store every successful batch before requesting the next or starting typesetting.
     # Cache keys cover the exact request, including source/target and text order.
     result = []
-    for batch in batches(texts):
-        body = payload(batch)
+    for batch in batches(texts, context):
+        body = payload(batch, context)
         path = cache / (hashlib.sha256(body).hexdigest() + ".json")
         if path.exists():
             values = json.loads(path.read_bytes())
@@ -173,24 +175,71 @@ def dialogue_boxes(page):
     return sorted(boxes, key=lambda box: (box["y"], box["x"]))
 
 
-def save_geometry(source, output, page):
+def refined_blocks(image, detect):
+    """Keep the full-page pass and recover smaller text in overlapping tiles."""
+    blocks = detect(image)
+    height, width = image.shape[:2]
+    dx, dy = width * 2 // 5, height * 2 // 5
+    if not dx or not dy:
+        return blocks
+
+    def duplicate(a, b):
+        x, y, r, s = map(int, a)
+        u, v, p, q = map(int, b)
+        area = max(0, min(r, p) - max(x, u)) * max(0, min(s, q) - max(y, v))
+        return area >= 0.55 * min((r - x) * (s - y), (p - u) * (q - v))
+
+    def shift(box, x, y):
+        # Preserve the detector's array type for OCR and rendering.
+        result = box.copy()
+        for i, offset in enumerate((x, y, x, y)):
+            result[i] += offset
+        return result
+
+    for y in (0, dy):
+        for x in (0, dx):
+            tile = image[y:y + height - dy, x:x + width - dx]
+            for block in detect(tile):
+                # Discard fragments at artificial seams, including clipped balloons.
+                a, b, r, s = block.bubble_xyxy if block.bubble_xyxy is not None else block.xyxy
+                if ((x and a <= 2) or (y and b <= 2)
+                        or (not x and r >= width - dx - 2) or (not y and s >= height - dy - 2)):
+                    continue
+                block.xyxy = shift(block.xyxy, x, y)
+                if block.bubble_xyxy is not None:
+                    block.bubble_xyxy = shift(block.bubble_xyxy, x, y)
+                old = next((item for item in blocks if duplicate(item.xyxy, block.xyxy)), None)
+                if old is not None:
+                    if old.bubble_xyxy is None and block.bubble_xyxy is not None:
+                        old.bubble_xyxy = block.bubble_xyxy
+                        old.text_class = block.text_class
+                    continue
+                block.lines = [[[u + x, v + y] for u, v in line] for line in block.lines or []]
+                blocks.append(block)
+    return blocks
+
+
+def save_geometry(source, output, page, detailed=False):
     boxes = dialogue_boxes(page)
     with source.open("rb") as handle:
         digest = hashlib.file_digest(handle, "sha256").hexdigest()
     metadata = {"sha256": digest, "dialogues": boxes}
+    if detailed:
+        metadata["recognized"] = len(page.blocks)
     atomic_write(output, json.dumps(metadata, separators=(",", ":")).encode())
     return boxes
 
 
-def detect(source, output):
+def detect(source, output, detailed=False):
     if source.resolve() == output.resolve():
         raise WorkerError("invalid")
     from comic_page import ComicPage
 
-    save_geometry(source, output, ComicPage(source, detect_only=True))
+    options = {"refine": refined_blocks} if detailed else {}
+    save_geometry(source, output, ComicPage(source, detect_only=True, **options), detailed)
 
 
-def process(source, output):
+def process(source, output, detailed=False):
     secret = os.environ.get("DEEPL_AUTH_KEY_FILE")
     key = (Path(secret).read_text(encoding="utf-8-sig") if secret
            else os.environ.get("DEEPL_AUTH_KEY", "")).strip()
@@ -201,16 +250,23 @@ def process(source, output):
     from comic_page import ComicPage
 
     cache = Path(os.environ.get("PANEL_CT_CACHE", output.parent / ".texts"))
-    page = ComicPage(source)
+    page = ComicPage(source, refine=refined_blocks) if detailed else ComicPage(source)
     try:
-        boxes = save_geometry(source, output.with_suffix(".geometry.json"), page)
+        boxes = save_geometry(source, output.with_suffix(".geometry.json"), page, detailed)
     except (OSError, ValueError, TypeError, OverflowError):
+        if detailed:
+            raise
         boxes = []
     texts = [correct_ocr(block.text) for block in page.blocks]
-    image = page.render(translate(texts, key, cache)) if texts else source.read_bytes()
+    context = "\n".join(texts)[:8192] if detailed else None
+    image = page.render(translate(texts, key, cache, context)) if texts else source.read_bytes()
+    if detailed and (not texts or not page.rendered_count):
+        raise WorkerError("no_text")
     # Publish the JPEG last: the queue treats its presence as a completed job.
     try:
         metadata = {"sha256": hashlib.sha256(image).hexdigest(), "dialogues": boxes}
+        if detailed:
+            metadata["translated"] = page.rendered_count
         atomic_write(output.with_name(output.name + ".dialogues.json"),
                      json.dumps(metadata, separators=(",", ":")).encode())
     except (OSError, ValueError, TypeError, OverflowError):
@@ -219,13 +275,13 @@ def process(source, output):
 
 
 def main():
-    standalone = len(sys.argv) == 4 and sys.argv[1] == "--dialogues"
-    if not standalone and len(sys.argv) != 3:
+    mode = sys.argv[1] if len(sys.argv) == 4 else None
+    if len(sys.argv) != 3 and mode not in ("--dialogues", "--refine", "--refine-dialogues"):
         print("invalid", file=sys.stderr)
         return 2
     try:
-        action = detect if standalone else process
-        action(Path(sys.argv[-2]), Path(sys.argv[-1]))
+        action = detect if mode in ("--dialogues", "--refine-dialogues") else process
+        action(Path(sys.argv[-2]), Path(sys.argv[-1]), mode in ("--refine", "--refine-dialogues"))
     except WorkerError as exc:
         print(str(exc), file=sys.stderr)
         return 1

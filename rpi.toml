@@ -23,6 +23,7 @@ timeout = "60s"
 [secrets]
 files = [".secrets/deepl.key"]
 file_mode = "0640"
+groups = ["panel-jev"]
 
 [timeouts]
 fetch = "2m"

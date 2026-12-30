@@ -10,7 +10,9 @@ $project = Split-Path -Parent $PSScriptRoot
 $files = @(
   'rpi.toml', 'CREDITS.md',
   'deploy/compose.rpi.yaml', 'deploy/default.conf',
-  'sync/client.js', 'sync/server.cjs', 'sync/translation.cjs',
+  'sync/client.js', 'sync/server.cjs', 'sync/translation.cjs', 'sync/reviewed.cjs',
+  'sync/analysis.cjs',
+  'sync/jev.cjs', 'sync/jev-layout.cjs', 'sync/jev-layout.py', 'src/panels.js',
   'public/index.html', 'public/sw.js', 'public/manifest.webmanifest',
   'public/icon-192.png', 'public/icon-512.png', 'public/icon-maskable.png',
   'translation/Dockerfile', 'translation/.dockerignore', 'translation/requirements.txt',

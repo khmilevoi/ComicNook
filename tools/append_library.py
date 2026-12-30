@@ -1,11 +1,10 @@
 """Incremental Panel publication. Run from the project root.
 
 python -B tools/append_library.py upload <id> <page-count>
-python -B tools/append_library.py prepare [--manifest additions.json|doomsday.json]
-python -B tools/append_library.py release <current-html-sha256> <current-catalog-sha256>
+python -B tools/append_library.py prepare [--manifest partial-batch.json]
+python -B tools/append_library.py release <current-catalog-sha256>
 
-Only release changes the public catalog or page. For an HTML-only release the
-local catalog must equal the remote one, and no staged book files are needed.
+Only release updates the public index. The managed web app is deployed separately.
 """
 
 import argparse
@@ -22,7 +21,6 @@ import publish_library as publisher
 
 STAGE = publisher.STAGE
 CATALOG = STAGE / "library" / "index.json"
-HTML = STAGE.parent / "public" / "index.html"
 
 
 def digest(data):
@@ -50,7 +48,17 @@ def records(data):
     return rows
 
 
-REMOTE = publisher.CHECKS + r"""
+MANAGED_WEB = r"""
+container = json.loads(subprocess.check_output(['docker','inspect','panel-web-1']))[0]
+require(container['State']['Running'] and
+        {'HostIp':'192.168.50.10','HostPort':'8731'} in
+        (container['NetworkSettings']['Ports'].get('80/tcp') or []), 'Unexpected Panel port')
+require(any(m['Source']==str(library) and not m['RW'] and
+            m['Destination']=='/usr/share/nginx/html/library' for m in container['Mounts']),
+        'Unexpected library mount')
+"""
+CHECKS = publisher.HOST_CHECKS + MANAGED_WEB + publisher.LIBRARY_CHECKS + publisher.FILE_CHECKS
+REMOTE = CHECKS + r"""
 import fcntl
 import urllib.request
 
@@ -97,16 +105,16 @@ def stage(folder, name, data):
 request = json.load(sys.stdin)
 lock = os.open(root,os.O_RDONLY|os.O_DIRECTORY)
 fcntl.flock(lock,fcntl.LOCK_EX)
-catalog, html = library/'index.json', public/'index.html'
-before = {catalog:read(catalog), html:read(html)}
-current = json.loads(before[catalog])
+catalog = library/'index.json'
+before = read(catalog)
+current = json.loads(before)
 desired = request['catalog'].encode()
 require(sha(desired)==request['sha'], 'Catalog checksum mismatch')
 rows = json.loads(desired)
 require(rows[:len(current)]==current, 'Existing records changed')
 require(len({r['id'] for r in rows})==len(rows), 'Duplicate IDs')
-require(sha(before[catalog]) in (request['previous'],sha(desired)), 'Catalog changed')
-if before[catalog] != desired:
+require(sha(before) in (request['previous'],sha(desired)), 'Catalog changed')
+if before != desired:
     require(set(request['new'])=={r['id'] for r in rows[len(current):]}, 'Wrong additions')
 for row in rows:
     check_folder(row)
@@ -115,31 +123,20 @@ print('Checked',len(rows),'books,',sum(r['pages'] for r in rows),'pages')
 if sys.argv[1]=='prepare':
     sys.exit(0)
 require(sys.argv[1]=='release','Invalid action')
-page = request['html'].encode()
-require(sha(page)==request['html_sha'], 'HTML checksum mismatch')
-require(sha(before[html]) in (request['previous_html'],sha(page)), 'HTML changed')
-updates = {catalog:desired, html:page}
 client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 with tempfile.TemporaryDirectory(dir=root,prefix='.release-') as tmp:
-    staged = {}
-    for target,data in updates.items():
-        if before[target]!=data:
-            backup(target,before[target])
-            staged[target]=stage(Path(tmp),target.name,data)
-    changed = []
+    if before != desired:
+        backup(catalog,before)
+        path = stage(Path(tmp),catalog.name,desired)
+        require(read(catalog)==before, 'Concurrent change detected')
+        os.replace(path,catalog)
     try:
-        for target,path in staged.items():
-            require(read(target)==before[target], 'Concurrent change detected')
-            os.replace(path,target)
-            changed.append(target)
-        for target,url in [(catalog,'/library/index.json'),(html,'/')]:
-            with client.open('http://192.168.50.10:8731'+url, timeout=15) as result:
-                require(result.status==200 and result.read()==updates[target], 'GET mismatch '+url)
-                print(url,result.status,sha(updates[target]))
+        with client.open('http://192.168.50.10:8731/library/index.json', timeout=15) as result:
+            require(result.status==200 and result.read()==desired, 'GET mismatch /library/index.json')
+            print('/library/index.json',result.status,sha(desired))
     except Exception:
-        for target in reversed(changed):
-            if read(target)==updates[target]:
-                os.replace(stage(Path(tmp),target.name,before[target]),target)
+        if before != desired and read(catalog)==desired:
+            os.replace(stage(Path(tmp),catalog.name,before),catalog)
         raise
 """
 
@@ -149,10 +146,22 @@ def remote(action, data):
     subprocess.run(cmd, input=json.dumps(data).encode(), check=True)
 
 
+def normalize_additions(existing, additions):
+    # Тот же расчёт, что при первичной сборке каталога. Node запускается только локально.
+    result = subprocess.run(
+        ["node", str(Path(__file__).with_name("catalog-arcs.mjs"))],
+        input=json.dumps({"existing": existing, "additions": additions}).encode(),
+        stdout=subprocess.PIPE, check=True,
+    )
+    return records(result.stdout)
+
+
 def prepare(manifest="additions.json"):
+    if not re.fullmatch(r"(additions|doomsday|partial-[a-z0-9-]+)\.json", manifest):
+        raise ValueError("Invalid manifest filename")
     original = read(CATALOG)
     existing = records(original)
-    additions = records(read(STAGE / manifest))
+    additions = normalize_additions(existing, records(read(STAGE / manifest)))
     known = {row["id"]: row for row in existing}
     for row in additions:
         if row["id"] in known and known[row["id"]] != row:
@@ -177,8 +186,8 @@ def prepare(manifest="additions.json"):
     print("Local catalog:", digest(read(CATALOG)), "books:", len(combined))
 
 
-def release(previous_html, previous_catalog):
-    data, html = read(CATALOG), read(HTML)
+def release(previous_catalog):
+    data = read(CATALOG)
     desired = records(data)
     new = {}
     if digest(data) != previous_catalog:
@@ -186,11 +195,12 @@ def release(previous_html, previous_catalog):
         base = records(original)
         if digest(original) != previous_catalog or desired[:len(base)] != base:
             raise ValueError("Catalog is not an extension of the specified snapshot")
-        new = publisher.validate_books(desired[len(base):])
+        additions = desired[len(base):]
+        if additions and normalize_additions(base, additions) != additions:
+            raise ValueError("Missing or incomplete arc metadata: run prepare before release")
+        new = publisher.validate_books(additions)
     remote("release", {"catalog": data.decode(), "sha": digest(data),
-                       "previous": previous_catalog, "new": new,
-                       "html": html.decode(), "html_sha": digest(html),
-                       "previous_html": previous_html})
+                       "previous": previous_catalog, "new": new})
 
 
 def checksum(text):
@@ -206,17 +216,17 @@ if __name__ == "__main__":
     upload.add_argument("id")
     upload.add_argument("pages", type=int)
     prepare_cli = modes.add_parser("prepare")
-    prepare_cli.add_argument("--manifest", choices=("additions.json", "doomsday.json"), default="additions.json")
+    prepare_cli.add_argument("--manifest", default="additions.json")
     publish = modes.add_parser("release")
-    publish.add_argument("previous_html", type=checksum)
     publish.add_argument("previous_catalog", type=checksum)
     args = cli.parse_args()
     publisher.SSH.insert(1, "-4")
     if args.action == "upload":
         if args.id in {row["id"] for row in records(read(CATALOG))}:
             cli.error("Book already listed in the local catalog")
-        publisher.upload(publisher.validate_books([{"id": args.id, "title": args.id, "pages": args.pages}]))
+        books = publisher.validate_books([{"id": args.id, "title": args.id, "pages": args.pages}])
+        publisher.upload(books, CHECKS + publisher.UPLOAD)
     elif args.action == "prepare":
         prepare(args.manifest)
     else:
-        release(args.previous_html, args.previous_catalog)
+        release(args.previous_catalog)

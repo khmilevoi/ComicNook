@@ -14,7 +14,7 @@ const sizes = {
   'hickman-avengers-4':515, 'hickman-avengers-5':516,
   'avengers-world':510, 'battleworld-2025-tpb':135
 };
-const code = ['issues','order','editions'].map(name =>
+const code = ['issues','order','book-arcs','editions'].map(name =>
   scriptSource(name)).join('\n;\n');
 
 function library(context = {}) {

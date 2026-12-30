@@ -4,7 +4,7 @@
   'use strict';
   function install() {
     /* DETECTORS */
-    return function raster(image,limit) {
+    function raster(image,limit) {
       const w=image.naturalWidth || image.width, h=image.naturalHeight || image.height;
       const ratio=Math.min(1,limit/Math.max(w,h));
       const width=Math.max(1,Math.round(w*ratio)), height=Math.max(1,Math.round(h*ratio));
@@ -16,13 +16,20 @@
       const pixels=context.getImageData(0,0,width,height);
       canvas.width=0;
       return pixels;
-    };
+    }
+    function detectDialogues(pixels) {
+      const detector=globalThis.DialogueDetector;
+      return detector.detect(pixels).map(box=>({
+        ...box,letterHeight:detector.letterHeight(pixels,box)
+      }));
+    }
+    return {raster,detectDialogues};
   }
-  function workerMain(raster) {
+  function workerMain({raster,detectDialogues}) {
     self.onmessage=({data:{bitmap,small,large,includeDialogues}}) => {
       try {
         const panels=self.PanelDetector.detect(small || raster(bitmap,800));
-        const dialogues=includeDialogues ? self.DialogueDetector.detect(large || raster(bitmap,1500)) : [];
+        const dialogues=includeDialogues ? detectDialogues(large || raster(bitmap,1500)) : [];
         self.postMessage({panels,dialogues});
       } catch {
         self.postMessage(null);
@@ -32,7 +39,7 @@
     };
   }
 
-  const raster=install();
+  const {raster,detectDialogues}=install();
   const yieldTask=()=>new Promise(resolve=>setTimeout(resolve,0));
   let worker, active, pending, timeout, unsupported=false;
   function stop() {
@@ -61,7 +68,7 @@
       if (job.includeDialogues) {
         await yieldTask();
         if (active!==job) return;
-        dialogues=window.DialogueDetector.detect(raster(job.image,1500));
+        dialogues=detectDialogues(raster(job.image,1500));
       }
       result={panels,dialogues};
     } catch {

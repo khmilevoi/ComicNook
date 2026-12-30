@@ -1,7 +1,8 @@
 import { $, $$, make } from './dom.js';
 import { artwork, group, localTab, options, persist, render, russian, series, state } from './app.js';
 import { arcTree } from './arcs.js';
-import { bestCopy, chaptersByBook, libraryIssues, mediaType, mostRecent, shelfVolumes, volumeFor } from './editions.js';
+import { arcReadingOrder } from './arc-view.js';
+import { bestCopy, chaptersByBook, libraryIssues, mediaType, mostRecent, shelfVolumes, volumeFor, wholeBookForIssue } from './editions.js';
 
 // The same issue can be present in several editions. Keep one card and point
 // to the preferred local copy without changing the user's Marvel collection.
@@ -9,18 +10,27 @@ let savedOnly = false;
 function clearSavedFilter() { savedOnly = false; }
 window.smartReadingOrder = () => {
   if (series === localTab) return arcTree(libraryIssues()).books;
+  if (arcReadingOrder()) return arcReadingOrder();
   return state.books.filter(book => bestCopy(book.id))
     .sort((a,b) => (a.position ?? Infinity) - (b.position ?? Infinity));
 };
 window.smartIsRead = issue => {
   const id = String(issue.id);
-  return !!(state.books.find(book => book.id === id) ?? state.issueMarks?.[id])?.read;
+  return !!(wholeBookForIssue(id) ?? state.books.find(book => book.id === id) ?? state.issueMarks?.[id])?.read;
 };
 const volumeFocus = new Map();
 function shelfRecord(issue, records) {
   const id = String(issue.id);
   const linked = records ? records.get(id) : state.books.find(b => b.id === id);
   if (linked) return linked;
+  // Синхронизация может обновить том даже при открытом меню выпуска.
+  // Читаем и меняем только нужное поле в томе, не копируя устаревшие отметки.
+  const book = wholeBookForIssue(id);
+  if (book) return {...issue,id,localIssue:true,cover:book.cover,
+    get read() { return book.read; }, set read(value) { book.read = value; },
+    get fav() { return book.fav; }, set fav(value) { book.fav = value; },
+    get opened() { return book.opened; }, set opened(value) { book.opened = value; }
+  };
   const source = bestCopy(id);
   return {...issue, id, localIssue:true, cover:source?.book.cover,
     ...state.issueMarks?.[id]};
@@ -29,23 +39,27 @@ function openShelfIssue(issue) {
   options(shelfRecord(issue));
 }
 function rememberIssue(book) {
-  if (!book.localIssue) return;
+  if (!book.localIssue || wholeBookForIssue(book.id)) return;
   const {fav,read,opened} = book;
   (state.issueMarks ??= {})[book.id] = {fav:!!fav,read:!!read,opened:opened || 0};
 }
 function issueNumber(issue) {
-  return String(issue.no ?? issue.title.match(/[#№]\s*(\d+(?:\.\d+)?)/)?.[1] ?? '');
+  return String(issue.no ?? issue.title.match(/[#№]\s*(\d+(?:[.,]\d+)?)/)?.[1] ?? '').replace(
+    ',',
+    '.',
+  );
 }
-function shelfArt(issue,copy) {
+function shelfArt(issue,copy,arcCover = false) {
   const parent = copy.book;
   const offline = window.PanelDownloads?.offline;
-  const chapter = issue.localIssue && issue.id.startsWith('local-');
+  const chapter = issue.localIssue && issue.id.startsWith('local-') &&
+    (copy.page !== 1 || copy.last !== parent.pages);
   const cover = chapter ? 'chapters/' + parent.id + '-' + copy.page + '.jpg' : issue.cover;
   const useVolume = !cover || cover === parent.cover || (offline && (chapter || /^https:/i.test(cover)));
   const frame = artwork(useVolume ? parent : {...issue,cover});
   const number = issueNumber(issue);
   const badge = () => {
-    if (number && !frame.querySelector('.issueNo')) frame.append(make('span','issueNo','№' + number));
+    if (!arcCover && number && !frame.querySelector('.issueNo')) frame.append(make('span','issueNo','№' + number));
   };
   if (useVolume || chapter) badge();
   if (!useVolume) {
@@ -88,18 +102,52 @@ function savedIssue(issue) {
   const copy = bestCopy(issue.id);
   return !!copy && !!window.PanelDownloads?.saved(copy.book.id,copy.page,copy.last);
 }
-function localMatch(issue,query) {
-  const aliases = russian.filter(([re]) => re.test(issue.title)).map(([,word]) => word);
-  const number = issueNumber(issue);
-  const text = [issue.title,issue.chapter,issue.year,issue.series,...aliases].join(' ').toLowerCase();
-  const normalized = query.replace(/(\d),(\d)/g,'$1.$2').replace(/[#№]\s*(?=\d)/g,'#');
-  return normalized.split(/\s+/).every(word => {
-    if (/^#\d+(\.\d+)?$/.test(word)) return number === word.slice(1);
-    if (/^\d+(\.\d+)?$/.test(word) && number) {
-      return word === number || word === String(issue.year) || word === String(issue.id);
+function searchText(value) {
+  // Сохраняем десятичную точку, чтобы 34.2 и 342 оставались разными номерами.
+  return String(value)
+    .normalize()
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/(\d),(?=\d)/g, '$1.')
+    .replace(/[^\p{L}\p{N}.]+|(?<!\d)\.|\.(?!\d)/gu, '');
+}
+function searchMatcher(query) {
+  if (!query.trim()) return () => true;
+  const numbers = [];
+  const terms = [];
+  for (const word of query
+    .replace(/[#№]\s*(?=\d)/g, ' #')
+    .trim()
+    .split(/\s+/)) {
+    if (/^#\d+([.,]\d+)?$/.test(word)) {
+      numbers.push(word.slice(1).replace(',', '.'));
+    } else {
+      const fragment = searchText(word);
+      if (fragment) terms.push({ word, fragment });
     }
-    return text.includes(word) || (!issue.localIssue && issue.id === word);
-  });
+  }
+  return (issue, arcTitles = []) => {
+    const number = issueNumber(issue);
+    if (!numbers.every((expected) => number === expected)) return false;
+    if (numbers.length && !terms.length) return true;
+    const aliases = russian.filter(([re]) => re.test(issue.title)).map(([, word]) => word);
+    const fields = [
+      issue.title,
+      issue.chapter,
+      issue.year,
+      issue.series,
+      number,
+      ...aliases,
+      ...arcTitles,
+    ].filter((value) => value != null);
+    if (!terms.length) return fields.some((field) => String(field).includes(query.trim()));
+    const text = fields.map(searchText);
+    return terms.every(
+      ({ word, fragment }) =>
+        text.some((field) => field.includes(fragment)) ||
+        (!issue.localIssue && String(issue.id) === word),
+    );
+  };
 }
 function localBooksForShelf(query,issues) {
   const records = new Map(state.books.map(book => [book.id,book]));
@@ -113,7 +161,7 @@ function localBooksForShelf(query,issues) {
     singles = singles.filter(savedIssue);
   }
   const eligible = book => group === 'all' || book[group];
-  const matches = book => !query || localMatch(book,query);
+  const matches = searchMatcher(query);
   singles = singles.filter(book => eligible(book) && matches(book));
   volumeFocus.clear();
   volumes = volumes.filter(book => {
@@ -143,4 +191,4 @@ window.addEventListener('panel:downloads',() => {
   if (series === localTab && $('#reader').hidden) render();
 });
 
-export { clearSavedFilter, localBooksForShelf, openShelfIssue, rememberIssue, savedOnly, shelfArt, shelfRecord, showResume, volumeFocus, volumeSummary };
+export { clearSavedFilter, localBooksForShelf, searchMatcher, openShelfIssue, rememberIssue, savedOnly, shelfArt, shelfRecord, showResume, volumeFocus, volumeSummary };

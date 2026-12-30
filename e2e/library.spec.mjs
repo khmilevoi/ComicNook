@@ -4,12 +4,26 @@ const titles = books.map(book => book.title);
 
 test.use({ serviceWorkers: 'allow' });
 
+async function waitForShelf(page) {
+  // Синхронизация может заменить обложки. На каждом кадре запрашиваем актуальные
+  // элементы, а перед следующим действием даём браузеру отрисовать готовую полку.
+  await page.evaluate(() => document.fonts.ready.then(() => true));
+  await page.waitForFunction(() => [...document.querySelectorAll('#shelf img')].every(image => {
+    const box = image.getBoundingClientRect();
+    return !box.width || box.top >= innerHeight || (image.complete && image.naturalWidth > 0);
+  }));
+  await page.evaluate(() => new Promise(resolve =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+}
+
 test.beforeEach(async ({ page }) => {
   await page.goto('/');
   await expect(page.getByRole('button', { name: 'На плате', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await page.evaluate(() => navigator.serviceWorker.ready.then(() => true));
+  await expect(page.locator('#syncNow')).toHaveAttribute('data-state', 'ok');
   await page.locator('[data-mode="volumes"]').click();
   await expect(page.locator('#shelf h3')).toHaveText(titles);
-  await page.evaluate(() => navigator.serviceWorker.ready.then(() => true));
+  await waitForShelf(page);
 });
 
 test('Загрузки, подсказка и фильтр скачанных томов', async ({ page }) => {
@@ -37,11 +51,13 @@ test('Список, сетка, сортировка и восстановлен
     await route.continue();
   });
   await page.getByRole('button', { name: 'Сетка' }).click();
+  await waitForShelf(page);
   await page.getByLabel('Сортировка').selectOption('name');
   const sorted = [titles[2], titles[1], titles[0]];
   await expect(page.locator('#shelf h3')).toHaveText(sorted);
   try {
     await expect(page.locator('#syncNow')).toHaveAttribute('data-state', 'waiting');
+    await waitForShelf(page);
     await snapshot(page, 'grid-pending');
   } finally {
     saving.resolve();

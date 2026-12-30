@@ -26,6 +26,7 @@ function harness(options={}) {
       this.scope={OffscreenCanvas:Canvas,postMessage:data=>replies.push(()=>this.onmessage({data}))};
       this.scope.self=this.scope;
       runInNewContext(url,this.scope);
+      if(options.DialogueDetector) this.scope.DialogueDetector=options.DialogueDetector;
     }
     postMessage(data,transfer){
       calls.push({data,transfer});
@@ -37,8 +38,30 @@ function harness(options={}) {
     Blob:class {constructor([source]){this.source=source;}},setTimeout,clearTimeout,...options};
   context.window=context;
   runInNewContext(source,context);
+  if(options.DialogueDetector) context.DialogueDetector=options.DialogueDetector;
   return {api:context.PanelAnalysis,calls,instances,sizes,replies};
 }
+
+test('worker and fallback measure lettering on the same raster as local detection',async()=>{
+  for(const blocked of [true,false]){
+    let original;
+    const box=Object.freeze({x:.1,y:.15,w:.2,h:.12});
+    const DialogueDetector={
+      detect(pixels){ original=pixels; return [box]; },
+      letterHeight(pixels,region){
+        assert.equal(pixels,original);
+        assert.equal(region,box);
+        return 12/pixels.height;
+      }
+    };
+    const {api,sizes,replies}=harness({blocked,DialogueDetector});
+    const result=api.detect({naturalWidth:2000,naturalHeight:3000});
+    if(!blocked) replies.shift()();
+    assert.equal((await result).dialogues[0].letterHeight,12/1500);
+    assert.deepEqual(sizes,[[533,800],[1000,1500]]);
+    api.cancel();
+  }
+});
 
 test('worker transfers bounded rasters, reuses its instance and replaces pending pages',async()=>{
   const {api,calls,instances,sizes,replies}=harness();

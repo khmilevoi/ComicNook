@@ -19,6 +19,11 @@ function combineDialogues(detected,local = []) {
 }
 
 const dialogueResults = new Map();
+function rememberDialogues(id,page,boxes) {
+  const key = id+'/'+page;
+  if (dialogueResults.size>=48 && !dialogueResults.has(key)) dialogueResults.delete(dialogueResults.keys().next().value);
+  dialogueResults.set(key,boxes);
+}
 async function requestDialogues(id,page,signal) {
   const store = window.PanelOffline;
   const key = id+'/'+page;
@@ -43,8 +48,7 @@ async function requestDialogues(id,page,signal) {
         const {dialogues} = await response.json();
         const boxes = Array.isArray(dialogues) && !dialogues.length ? [] : store.validateDialogues(dialogues);
         if (!boxes || stop.aborted) return;
-        if (dialogueResults.size>=48) dialogueResults.delete(dialogueResults.keys().next().value);
-        dialogueResults.set(key,boxes);
+        rememberDialogues(id,page,boxes);
         if (store.has(id,page)) store.storePageDialogues(id,page,boxes).catch(()=>{});
         return boxes;
       }
@@ -62,4 +66,54 @@ async function requestDialogues(id,page,signal) {
   } catch { /* The local detector remains available offline or on an older server. */ }
 }
 
-export { combineDialogues, requestDialogues };
+// Look for a single outlined wordmark or a row of aligned display capitals.
+// This runs only on a small portrait preview, never on a full-resolution scan.
+function displayTitle({width:w,height:h,data}) {
+  if (!data || w>=h || h<160) return false;
+  const n = w*Math.ceil(h*.62);
+  const ink = new Uint8Array(n), queue = new Int32Array(n);
+  for (let i=0;i<n;i++) {
+    ink[i] = Math.min(data[4*i],data[4*i+1],data[4*i+2])>175;
+  }
+  const letters = [];
+  for (let start=0;start<n;start++) {
+    if (ink[start]!==1) continue;
+    let left=w,right=0,bottom=0,size=0;
+    const top=Math.floor(start/w);
+    function add(i) {
+      if (ink[i]!==1) return;
+      ink[i]=2;
+      queue[size++]=i;
+    }
+    add(start);
+    for (let k=0;k<size;k++) {
+      const i=queue[k],x=i%w;
+      left=Math.min(left,x);
+      right=Math.max(right,x);
+      bottom=Math.max(bottom,Math.floor(i/w));
+      if (x) add(i-1);
+      if (x<w-1) add(i+1);
+      add(i-w);
+      add(i+w);
+    }
+    const width=right-left+1,height=bottom-top+1,fill=size/(width*height);
+    if (!top || !left || right===w-1 || bottom===n/w-1 || height<h*.09 ||
+        height>h*.28 || fill<.09) continue;
+    if (width>w*.6 && fill<.35) {
+      // Count distinct strokes on each scanline, excluding simple borders.
+      const strokes = new Uint16Array(height);
+      for (let k=0;k<size;k++) {
+        const i=queue[k];
+        if (!ink[i-1]) strokes[Math.floor(i/w)-top]++;
+      }
+      if (strokes.filter(count => count>=7).length>height*.35) return true;
+    }
+    if (width>w*.025 && width<w*.2 && fill>.2) letters.push({top,bottom,left,right});
+  }
+  return letters.some(a => {
+    const row=letters.filter(b => Math.abs(a.top-b.top)<h*.01 && Math.abs(a.bottom-b.bottom)<h*.01);
+    return row.length>=5 && Math.max(...row.map(b=>b.right))-Math.min(...row.map(b=>b.left))>w*.5;
+  });
+}
+
+export { combineDialogues, requestDialogues, rememberDialogues, displayTitle };

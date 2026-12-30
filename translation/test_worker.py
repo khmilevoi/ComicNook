@@ -22,6 +22,56 @@ class WorkerTests(unittest.TestCase):
         self.cache = Path(directory.name)
         self.post = self.enterContext(patch("worker.requests.post"))
 
+    def test_refined_detection_merges_tiles_and_rejects_clipped_text(self):
+        image = Mock(shape=(100, 200, 3))
+        image.__getitem__ = Mock()
+        original = Mock(xyxy=[12, 12, 35, 25], bubble_xyxy=None)
+        duplicate = Mock(xyxy=[11, 12, 36, 24], bubble_xyxy=[5, 5, 40, 30])
+        clipped = Mock(xyxy=[0, 10, 21, 20], bubble_xyxy=None)
+        recovered = Mock(xyxy=[80, 20, 98, 30], bubble_xyxy=[72, 10, 106, 40],
+                         lines=[[[80, 20], [98, 20], [98, 30], [80, 30]]])
+        detect = Mock(side_effect=[[original], [duplicate], [clipped], [], [recovered]])
+        self.assertEqual(worker.refined_blocks(image, detect), [original, recovered])
+        self.assertEqual(detect.call_count, 5)
+        self.assertEqual(original.bubble_xyxy, [5, 5, 40, 30])
+        self.assertEqual(recovered.xyxy, [160, 60, 178, 70])
+        self.assertEqual(recovered.bubble_xyxy, [152, 50, 186, 80])
+        self.assertEqual(recovered.lines, [[[160, 60], [178, 60], [178, 70], [160, 70]]])
+
+    def test_refined_translation_has_page_context_and_separate_batch_cache(self):
+        source, target = self.cache/"in.jpg", self.cache/"out.jpg"
+        source.write_bytes(b"source")
+        page = Mock(image=Mock(shape=(100, 200, 3)), unread_bubbles=[], rendered_count=1, blocks=[
+            Mock(text=text, bubble_xyxy=None, xyxy=(10, y, 50, y+10))
+            for text, y in (("The door!", 10), ("YE5.", 40))
+        ])
+        page.render.return_value = b"refined"
+        comic = Mock(ComicPage=Mock(return_value=page))
+        self.enterContext(patch.dict(os.environ, {"DEEPL_AUTH_KEY": "test-key"}, clear=True))
+        self.enterContext(patch.dict("sys.modules", {"comic_page": comic}))
+        self.post.return_value = reply("Дверь!", "Да.")
+        worker.process(source, target)
+        with patch("sys.argv", ["worker.py", "--refine", str(source), str(target)]):
+            self.assertEqual(worker.main(), 0)
+            self.assertEqual(worker.main(), 0)
+        comic.ComicPage.assert_called_with(source, refine=worker.refined_blocks)
+        self.assertEqual(self.post.call_count, 2)
+        self.assertEqual(json.loads(self.post.call_args.kwargs["data"])["context"], "The door!\nYES.")
+        self.assertEqual(json.loads((self.cache/"out.geometry.json").read_bytes())["recognized"], 2)
+        self.assertEqual(json.loads((self.cache/"out.jpg.dialogues.json").read_bytes())["translated"], 1)
+        with self.assertRaisesRegex(worker.WorkerError, "too_large"):
+            list(worker.batches(["a"*129000], "x"*3000))
+        page.blocks = []
+        with self.assertRaisesRegex(worker.WorkerError, "no_text"):
+            worker.process(source, target, detailed=True)
+        self.assertEqual(target.read_bytes(), b"refined")
+        with patch.dict(os.environ, {}, clear=True), patch("sys.argv", [
+            "worker.py", "--refine-dialogues", str(source), str(self.cache/"only.json")
+        ]):
+            self.assertEqual(worker.main(), 0)
+        comic.ComicPage.assert_called_with(source, detect_only=True, refine=worker.refined_blocks)
+        self.assertEqual(self.post.call_count, 2)
+
     def test_stylised_lettering_before_translation(self):
         source, target = self.cache/"in.jpg", self.cache/"out.jpg"
         source.write_bytes(b"source")

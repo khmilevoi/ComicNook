@@ -1,11 +1,15 @@
+import { mountArcOptions } from './arc-options.tsx';
 import { $, icon, make } from './dom.js';
-import { artwork, render } from './app.js';
-import { bestCopy } from './editions.js';
-import { shelfArt } from './shelf.js';
-import { arcTree } from './arcs.js';
+import { artwork, byName, render, resetFilters, state } from './app.js';
+import { bestCopy, chooseCopy, editionSlots, libraryIssues, mediaType } from './editions.js';
+import { shelfArt, shelfRecord, searchMatcher } from './shelf.js';
+import { arcCatalog, arcTree } from './arcs.js';
+import { invisibles, invisiblesEdition } from './book-arcs.js';
 
 // Keep navigation on this device. Searching should never lose a reader's place.
-const arcViews = new Map();
+let view = {id:'catalog',flat:false};
+const returnPositions = new Map();
+let currentOrder;
 const activeIssueQueues = new Map();
 function activeQueueForIssue(book) {
   return activeIssueQueues.get(String(book.id));
@@ -13,16 +17,7 @@ function activeQueueForIssue(book) {
 
 function arcOptions(key,title,books,active,previous) {
   const dialog = make('dialog','arcOptions');
-  const heading = make('h2','',title);
-  heading.id = 'arcOptionsTitle';
-  dialog.setAttribute('aria-labelledby',heading.id);
-  const top = make('div','row');
-  const close = make('button','close');
-  close.setAttribute('aria-label','Закрыть');
-  close.append(icon('cross'));
-  close.onclick = () => dialog.close();
-  top.append(heading,close);
-  dialog.append(top);
+  dialog.setAttribute('aria-labelledby','arcOptionsTitle');
   function choose(mode) {
     dialog.close();
     PanelArcs.start(key,mode);
@@ -30,33 +25,16 @@ function arcOptions(key,title,books,active,previous) {
     if (!active) PanelArcs.resume(key);
   }
   const available = books.filter(book => bestCopy(book.id)).length;
-  if (available) {
-    dialog.append(make('p','',available === books.length
-      ? 'Как скачивать выпуски этой арки?' : 'На плате доступно ' + available + ' из ' + books.length + '. Остальные открываются онлайн.'));
-    for (const [mode,label,hint] of [
-      ['smart','По три выпуска','Скачивать новые выпуски и удалять прочитанные автокопии. Если перевод включён, новые выпуски расходуют лимит DeepL.'],
-      ['all','Всю арку','Скачать все доступные выпуски и сохранить их после чтения.']
-    ]) {
-      const option = make('button','arcOption');
-      const text = make('span');
-      text.append(make('strong','',label),make('small','',hint));
-      option.append(text,icon(active?.mode === mode ? 'done' : 'next'));
-      if (active?.mode === mode) option.setAttribute('aria-current','true');
-      option.onclick = () => choose(mode);
-      dialog.append(option);
-    }
-  } else if (!active) {
-    dialog.append(make('p','','Выпуски этой арки открываются онлайн. Скачивание недоступно.'));
-    const start = make('button','primary','Начать чтение');
-    start.onclick = () => choose('smart');
-    dialog.append(start);
-  }
-  if (active) {
-    const stop = make('button','secondary','Убрать из активных');
-    stop.onclick = () => { dialog.close(); PanelArcs.stop(key); };
-    dialog.append(stop);
-  }
-  dialog.onclose = () => dialog.remove();
+  const unmount = mountArcOptions(dialog,{
+    title, available, total:books.length, activeMode:active?.mode,
+    onChoose:choose,
+    onClose:() => dialog.close(),
+    onStop:() => { dialog.close(); PanelArcs.stop(key); }
+  });
+  dialog.onclose = () => {
+    unmount();
+    dialog.remove();
+  };
   document.body.append(dialog);
   dialog.showModal();
 }
@@ -102,7 +80,7 @@ function renderActiveArcs(queues,filtered) {
     settings.setAttribute('aria-haspopup','dialog');
     settings.setAttribute('aria-label','Настройки арки «' + title + '»');
     settings.append(make('span','',books.some(book => bestCopy(book.id))
-      ? mode === 'all' ? 'Целиком' : 'По три' : 'Онлайн'),icon('dots'));
+      ? mode === 'all' ? 'Целиком' : 'По пять' : 'Онлайн'),icon('dots'));
     settings.onclick = () => arcOptions(key,title,books,queue);
     row.append(resume,settings);
     if (done && next && !queues.some(q => q.key === next.key)) {
@@ -116,123 +94,224 @@ function renderActiveArcs(queues,filtered) {
   host.replaceChildren(make('h2','','Активные арки'),list);
 }
 function resetArcs() {
-  arcViews.clear();
-  for (const name of ['doom','local']) {
-    try { localStorage.removeItem('panel-arcs-' + name); } catch {}
-  }
+  view = {id:'catalog',flat:false};
+  returnPositions.clear();
+}
+function arcReadingOrder() {
+  return currentOrder;
 }
 function arcPath(node,id) {
   if (node.id === id) return [node];
-  for (const child of node.children) {
+  for (const child of [...node.children,...(node.related || [])]) {
     const tail = arcPath(child,id);
     if (tail) return [node,...tail];
   }
 }
-function renderArcs(source,name,filtered) {
-  const queues = PanelArcs.queues();
-  renderActiveArcs(queues,filtered);
-  activeIssueQueues.clear();
-  const host = $('#arcView');
-  host.hidden = !name || !source.length;
-  if (host.hidden) return {books:source,count:source.length,folders:false};
-
-  const root = arcTree(source);
-  const key = 'panel-arcs-' + name;
-  if (!arcViews.has(key)) {
-    let saved;
-    try { saved = JSON.parse(localStorage.getItem(key)); } catch {}
-    arcViews.set(key,{id:saved?.id || root.id,flat:saved?.flat === true});
+function navigate(id,flat = false,back = false) {
+  const saved = back && returnPositions.get(id);
+  if (!back && id !== view.id) {
+    returnPositions.set(view.id,{top:window.scrollY,card:id});
   }
-  const current = arcViews.get(key);
-  // Filters apply across the collection. Restore the original arc on clearing.
-  const view = filtered ? (current.results ??= {id:root.id,flat:true}) : current;
-  if (!filtered) delete current.results;
-  const path = arcPath(root,view.id) || [root];
-  const node = path[path.length-1];
-  const parent = path[path.length-2];
-  // When parent and child overlap, update only the most specific open route.
-  const keys = path.map(item => name + ':' + item.id);
-  const relevant = queues.filter(queue => queue.key.startsWith(name + ':'));
-  relevant.sort((a,b) => keys.indexOf(a.key) - keys.indexOf(b.key));
-  for (const queue of relevant) {
-    for (const issue of queue.books) activeIssueQueues.set(String(issue.id),queue);
-  }
-  function navigate(id,flat = false) {
-    Object.assign(view,{id,flat});
-    if (!filtered) {
-      try { localStorage.setItem(key,JSON.stringify(view)); } catch {}
+  if (id !== view.id) resetFilters(false);
+  view = {id,flat};
+  render();
+  if (saved) {
+    const card = Array.from($('#shelf').querySelectorAll('.arcCard .book'))
+      .find(button => button.dataset.arc === saved.card);
+    if (card) {
+      card.focus({preventScroll:true});
+      window.scrollTo(0,saved.top);
+      const bounds = card.getBoundingClientRect();
+      if (bounds.bottom <= 0 || bounds.top >= window.innerHeight) card.scrollIntoView({block:'nearest'});
+      return;
     }
-    render();
-    const target = host.querySelector('h2') || host.querySelector('[aria-pressed=true]');
-    target?.focus({preventScroll:true});
-    if (host.getBoundingClientRect().top < 0) host.scrollIntoView({block:'start'});
   }
+  const target = $('#arcView h2') || $('#shelf .book');
+  target?.focus({preventScroll:true});
+  window.scrollTo(0,0);
+}
+
+function arcCard(node) {
+  const article = make('article','arcCard');
+  const button = make('button','book');
+  button.dataset.arc = node.id;
+  button.setAttribute('aria-label',node.title);
+  button.onclick = () => navigate(node.id);
+  const first = node.books.find(book => book.id !== 'local-'+invisibles.preview+'-1' &&
+    book.id !== 'local-'+invisibles.secondPreview+'-1') || node.books[0];
+  const copy = bestCopy(first.id);
+  const cover = copy ? shelfArt(first,copy,true) : artwork(first);
+  const info = make('span','caption');
+  if (node.editions) info.append(make('small','arcFormat',
+    node.readingKey === invisibles.collected ? 'Том 1 · Deluxe Edition' : 'Том 1 · Отдельные выпуски'));
+  const progress = arcProgress(node.books);
+  button.setAttribute('aria-description',progress.textContent);
+  info.prepend(make('h3','',node.title));
+  info.append(progress);
+  button.append(cover,info,icon('next'));
+  article.append(button);
+  return article;
+}
+
+function editionPicker(node,queues) {
+  const area = make('div','arcEditions');
+  const options = make('div','arcModes');
+  options.setAttribute('role','group');
+  options.setAttribute('aria-label','Издание');
+  for (const edition of node.editions) {
+    const option = make('button','',edition.id === invisibles.key ? 'Отдельные выпуски' : 'Deluxe Edition');
+    option.setAttribute('aria-pressed',String(edition.id === node.readingKey));
+    option.onclick = () => {
+      PanelArcs.selectEdition(edition.id);
+      $('#arcView .arcEditions [aria-pressed=true]')?.focus({preventScroll:true});
+    };
+    options.append(option);
+  }
+  area.append(make('strong','','Издание первого тома'),options);
+  const note = node.readingKey === invisibles.collected
+    ? 'Deluxe Edition охватывает № 1–25 первого тома. King Mob in Hexy уже в первой книге. Тома 2 и 3 идут отдельными выпусками.'
+    : 'Превью открывают первый и второй тома. King Mob in Hexy идёт между № 4 и № 5 первого тома.';
+  area.append(make('p','arcEditionNote',note));
+  const other = queues.find(queue => invisiblesEdition(queue.key) &&
+    invisiblesEdition(queue.key) !== node.readingKey);
+  if (other) area.append(make('p','arcEditionNotice',
+    'Сейчас активна арка «'+other.title+'». При запуске этого издания прежняя очередь остановится, закладка сохранится.'));
+  return area;
+}
+
+function copyPicker(issue,book,slot) {
+  const area = make('div','arcEditions arcCopies');
+  const options = make('div','arcModes');
+  options.setAttribute('role','group');
+  options.setAttribute('aria-label','Издание');
+  for (const copy of slot.copies) {
+    const button = make('button','',mediaType(copy.id));
+    button.setAttribute('aria-pressed',String(copy === book));
+    button.dataset.copy = copy.id;
+    button.onclick = () => {
+      chooseCopy(copy);
+      $('#arcView [data-copy="'+copy.id+'"]')?.focus({preventScroll:true});
+    };
+    options.append(button);
+  }
+  area.append(make('strong','',issue.title),options);
+  return area;
+}
+
+function arcHeader(host,path,queues,showModes) {
+  const node = path.at(-1);
+  const crumbs = make('nav','arcPath');
+  crumbs.setAttribute('aria-label','Путь к арке');
+  const back = make('button','arcBack','Назад');
+  back.prepend(icon('next'));
+  back.onclick = () => navigate(path.at(-2).id,false,true);
+  crumbs.append(back);
+  for (const ancestor of path.slice(0,-1)) {
+    const up = make('button','',ancestor.title);
+    up.onclick = () => navigate(ancestor.id,false,true);
+    crumbs.append(up,icon('next'));
+  }
+  crumbs.lastChild.remove();
+  const heading = make('div','arcHeading');
+  const info = make('div','arcDetail');
+  const title = make('h2','',node.title);
+  title.tabIndex = -1;
+  info.append(title,arcProgress(node.books));
+  const actions = make('div','arcActions');
+  const key = node.readingKey || node.id;
+  const active = queues.find(queue => queue.key === key);
+  if (active && !active.done) {
+    const resume = make('button','arcStart','Продолжить');
+    resume.prepend(icon('pages'));
+    resume.onclick = () => PanelArcs.resume(key);
+    actions.append(resume);
+  }
+  const start = make('button',active ? 'arcManage' : 'arcStart',active ? 'Настройки арки' : 'Начать арку');
+  start.prepend(icon(active ? 'dots' : 'pages'));
+  start.setAttribute('aria-haspopup','dialog');
+  const label = node.editions?.find(edition => edition.id === key)?.title || node.title;
+  start.onclick = () => arcOptions(key,label,node.books,active);
+  actions.append(start);
+  heading.append(info,actions);
+  host.append(crumbs,heading);
+  if (node.editions?.length) host.append(editionPicker(node,queues));
+  if (!node.children.length || view.flat) {
+    for (const issue of node.books) {
+      const book = bestCopy(issue.id)?.book;
+      const slot = editionSlots.get(book?.id);
+      if (slot) host.append(copyPicker(issue,book,slot));
+    }
+  }
+  if (!showModes) return;
   const modes = make('div','arcModes');
   modes.setAttribute('role','group');
   modes.setAttribute('aria-label','Показать выпуски');
-  for (const [flat,label] of [[false,'По аркам'],[true,'Все подряд']]) {
+  for (const [flat,label] of [[false,'Под-арки'],[true,'Все подряд']]) {
     const button = make('button','',label);
     button.setAttribute('aria-pressed',String(flat === view.flat));
     button.onclick = () => navigate(node.id,flat);
     modes.append(button);
   }
-  host.replaceChildren(modes);
-  function addStart(item,title) {
-    const arcKey = name + ':' + item.id;
-    const active = relevant.find(queue => queue.key === arcKey);
-    const start = make('button','arcStart',active ? 'Настройки арки' : 'Начать арку');
-    start.prepend(icon(active ? 'dots' : 'pages'));
-    start.setAttribute('aria-haspopup','dialog');
-    start.onclick = () => arcOptions(arcKey,title,item.books,active);
-    host.append(arcProgress(item.books),start);
-  }
-  if (view.flat && !filtered) addStart(root,name === 'local' ? 'На плате' : 'Думсдей');
-  if (view.flat) return {books:root.books.slice(),count:root.books.length,folders:false};
-
-  if (parent) {
-    const crumbs = make('nav','arcPath');
-    crumbs.setAttribute('aria-label','Путь к арке');
-    for (const ancestor of path.slice(0,-1)) {
-      const up = make('button','',ancestor.title);
-      up.onclick = () => navigate(ancestor.id);
-      crumbs.append(up,icon('next'));
-    }
-    const heading = make('div','arcHeading');
-    const title = make('h2','',node.title);
-    title.tabIndex = -1;
-    heading.append(title);
-    if (parent.children.length > 1) {
-      const picker = make('label','arcSwitch','Другие арки');
-      const select = make('select');
-      select.setAttribute('aria-label','Перейти в соседнюю арку');
-      for (const sibling of parent.children) {
-        const option = make('option','',sibling.title);
-        option.value = sibling.id;
-        option.selected = sibling === node;
-        select.append(option);
-      }
-      select.onchange = () => navigate(select.value);
-      picker.append(icon('chevron'),select);
-      heading.append(picker);
-    }
-    host.append(crumbs,heading);
-    if (!filtered) addStart(node,node.title);
-  }
-
-  const folders = !!node.children.length;
-  if (folders) {
-    const rows = make('ol','arcRows');
-    for (const child of node.children) {
-      const row = make('li');
-      const button = make('button');
-      button.append(make('span','arcName',child.title),arcProgress(child.books),icon('next'));
-      button.onclick = () => navigate(child.id);
-      row.append(button);
-      rows.append(row);
-    }
-    host.append(rows);
-  }
-  return {books:folders ? [] : node.books.slice(),count:node.books.length,folders};
+  host.append(modes);
 }
 
-export { activeQueueForIssue, renderArcs, resetArcs };
+function matchingArcBooks(node, matches, parents = []) {
+  const titles = [...parents, node.title];
+  if (node.children.length) {
+    return node.children.flatMap((child) => matchingArcBooks(child, matches, titles));
+  }
+  return node.books.filter((book) => matches(book, titles));
+}
+function renderArcs(source,name,query,group,savedOnly) {
+  const queues = PanelArcs.queues();
+  const filtered = !!query || savedOnly || group !== 'all';
+  const host = $('#arcView');
+  host.replaceChildren();
+  host.hidden = true;
+  currentOrder = null;
+  activeIssueQueues.clear();
+  const catalog = name === 'catalog';
+  renderActiveArcs(queues,filtered || catalog);
+  if (!name) return {books:source};
+  const board = catalog ? libraryIssues().map(issue => shelfRecord(issue)) : source;
+  const root = catalog ? arcCatalog(source,board,PanelArcs.selectedEdition()) : null;
+  const path = catalog ? arcPath(root,view.id) || [root] : [];
+  const node = path.at(-1);
+  const atRoot = node === root;
+  const keys = path.map(item => item.readingKey || item.id);
+  const local = !catalog || node.id.startsWith('local:');
+  const edition = path.find(item => item.editions)?.readingKey;
+  const relevant = queues.filter(queue => queue.key.startsWith(local ? 'local:' : 'doom:') &&
+    (!edition || !invisiblesEdition(queue.key) || invisiblesEdition(queue.key) === edition));
+  relevant.sort((a,b) => keys.indexOf(a.key) - keys.indexOf(b.key));
+  for (const queue of relevant) {
+    for (const issue of queue.books) activeIssueQueues.set(String(issue.id),queue);
+  }
+  if (!catalog) return {books:arcTree(source).books};
+  const search = searchMatcher(query);
+  const matches = (book,titles) => (group === 'all' || book[group]) && search(book,titles);
+  if (!atRoot) {
+    host.hidden = false;
+    currentOrder = node.books;
+    arcHeader(host,path,queues,node.children.length && !filtered);
+    if (view.flat || filtered || !node.children.length) {
+      return {books:matchingArcBooks(node,matches,path.slice(1,-1).map(item => item.title))};
+    }
+  }
+  const folders = node.children.filter(child => !filtered ||
+    [...(child.editions || [child]),...(child.related || [])].some(route =>
+      matchingArcBooks(route,matches).length));
+  if (state.order === 'name') folders.sort((a,b) => byName.compare(a.title,b.title));
+  if (state.order === 'recent') {
+    const recent = arc => Math.max(...arc.books.map(book => book.opened || 0));
+    folders.sort((a,b) => recent(b)-recent(a));
+  }
+  if (state.order === 'new') folders.reverse();
+  const cards = folders.map(arcCard);
+  if (node.related?.length) {
+    cards.push(make('h3','arcDivider','Читать отдельно'),...node.related.map(arcCard));
+  }
+  return {books:[],cards,count:atRoot ? folders.length : node.books.length};
+}
+
+export { activeQueueForIssue, renderArcs, resetArcs, arcReadingOrder };

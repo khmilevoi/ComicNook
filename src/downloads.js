@@ -1,4 +1,9 @@
+import { renderReuseDialog } from './reuse-dialog.tsx';
+import { layoutQueue } from './jev.js';
+import { renderDownloadPanel } from './download-panel.tsx';
+import { issueOnlyIds } from './book-arcs.js';
 import { $, $$, icon, make, setDownloaded } from './dom.js';
+import { backgroundProgress, bytes, launchLabel, panelNotice, statusLine } from './download-presentation.ts';
 import { localBooks, localTab, render, series } from './app.js';
 import { bestCopy, chapterURL, chaptersByBook, issuesInBook, mediaType, pagesForIssue, preferredBook, volumeFor } from './editions.js';
 
@@ -8,7 +13,8 @@ function containsPages(item,bookId,first,last) {
   return item.bookId === bookId && item.first <= first && item.last >= last;
 }
 function wholeBook(item) {
-  return item.first === 1 && localBooks.some(b => b.id === item.bookId && b.pages === item.last);
+  return item.first === 1 && !issueOnlyIds.has(item.bookId) &&
+    localBooks.some(b => b.id === item.bookId && b.pages === item.last);
 }
 function storedIssue(item) {
   if (wholeBook(item)) return null;
@@ -67,22 +73,16 @@ function downloadGroups(items) {
   const dialog = $('#downloads');
   const launch = $('#openDownloads');
   const notice = $('#networkNote');
-  const list = $('#downloadList');
+  const body = $('#downloads .downloadBody');
   const secureAddress = '__PANEL_HTTPS_URL__';
   const installed = matchMedia('(display-mode: standalone)');
-  let refreshRows = [], lastLayout;
+  let panelError = '';
   const refreshButtons = new WeakMap();
   let state = store.snapshot();
   let prompt, installedHere = !!navigator.standalone;
   let offline = !navigator.onLine;
   let signature;
 
-  function bytes(n) {
-    const unit = n >= 2**30 ? 3 : n >= 2**20 ? 2 : n ? 1 : 0;
-    const value = n / 1024**unit;
-    return value.toLocaleString('ru-RU',{maximumFractionDigits:value < 10 ? 2 : 1}) +
-      ' ' + ['Б','КиБ','МиБ','ГиБ'][unit];
-  }
   function saved(bookId,first,last) {
     const match = state.items.find(i => i.status === 'ready' && containsPages(i,bookId,first,last));
     if (match) return match;
@@ -96,53 +96,48 @@ function downloadGroups(items) {
     return state.items.find(i => containsPages(i,bookId,first,last));
   }
   function markShelf() {
-    if (dialog.open) renderGroups();
+    if (dialog.open) updatePanel();
     for (const card of $$('#shelf article[data-source]')) {
       const {source,first,last} = card.dataset;
       setDownloaded(card,!!saved(source,+first,+last));
     }
   }
 
-  function installOptions() {
-    $('#installPanel').hidden = !window.isSecureContext || installed.matches || installedHere;
-    $('#installApp').hidden = !prompt;
-    $('#installPanel details').hidden = !!prompt;
-    $('#installHelp').textContent = /iPad|iPhone|iPod/.test(navigator.userAgent)
+  const installHelp = /iPad|iPhone|iPod/.test(navigator.userAgent)
       ? 'В Safari нажми «Поделиться» и выбери «На экран Домой».'
       : /Android/.test(navigator.userAgent)
         ? 'В Chrome нажми ⋮, затем «Установить и создать ярлык» → «Установить». В некоторых версиях пункт называется «Добавить на главный экран».'
         : 'В Chrome открой меню ⋮ и найди «Установить Panel» или значок установки в адресной строке.';
-  }
   window.addEventListener('beforeinstallprompt',event => {
     event.preventDefault();
     prompt = event;
-    installOptions();
+    updatePanel();
   });
   window.addEventListener('appinstalled',() => {
     installedHere = true;
     prompt = null;
-    installOptions();
+    updatePanel();
   });
-  installed.addEventListener?.('change',installOptions);
-  $('#installApp').onclick = async () => {
+  installed.addEventListener?.('change',updatePanel);
+  async function install() {
     if (!prompt) return;
     const event = prompt;
     prompt = null;
     try {
       await event.prompt();
       if ((await event.userChoice).outcome === 'accepted') installedHere = true;
-    } catch { failure('Открой меню браузера, чтобы установить Panel.'); }
-    installOptions();
-  };
+    } catch { panelError = 'Открой меню браузера, чтобы установить Panel.'; }
+    updatePanel();
+  }
 
   function failure(message = '') {
-    $('#downloadError').hidden = !message;
-    $('#downloadError').textContent = message;
+    panelError = message;
+    if (dialog.open) updatePanel();
   }
   function open() {
-    failure();
+    panelError = '';
+    window.PanelTranslations.refresh(0,true);
     updatePanel();
-    installOptions();
     if (!dialog.open) dialog.showModal();
   }
   launch.hidden = false;
@@ -159,34 +154,21 @@ function downloadGroups(items) {
     const overlap = book && wholeBook(item) && overlappingIssues(book,state.items).length;
     if (!full.visual && !overlap && !(full.saved && wholeBook(item) && !item.status)) return false;
     const sheet = $('#reuseDialog');
-    const use = $('#useShared');
     sheet.returnValue = '';
-    $('#reuseDialog img').src = 'library/'+item.bookId+'/cover.jpg';
-    $('.planBook strong').textContent = item.title;
-    $('#planTotal').textContent = 'Всего '+full.total+' стр.';
-    $('#planVisual').hidden = !full.visual;
-    use.checked = !!full.visual;
-    const update = () => {
-      const plan = use.checked ? full : store.plan({...item,reuse:false});
-      $('#planSaved').hidden = !plan.saved;
-      $('#planSaved dd').textContent = plan.saved+' стр.';
-      $('#planShared').hidden = !plan.reused;
-      $('#planShared dd').textContent = plan.reused+' стр.';
-      $('#planNeeded dd').textContent = plan.missing+' стр.';
-      $('#planNote').textContent = full.visual
-        ? use.checked
-          ? 'На телефоне есть '+plan.visual+' стр. с тем же рисунком. Мелкие детали могут отличаться. Остальные возьмём из выбранного издания.'
-          : 'Похожие страницы скачаем заново. Точные копии останутся общими.'
-        : plan.saved || plan.exact
-          ? 'Уже сохранённые страницы не займут дополнительного места.'
-          : 'Выпуски пересекаются, но подходящих страниц на устройстве не нашлось.';
-      $('#downloadMissing').textContent = plan.missing === 0 ? 'Сохранить без скачивания' :
-        plan.missing === plan.total ? 'Скачать полностью' : 'Скачать недостающие';
-    };
-    use.onchange = update;
-    update();
+    const cover = store.coverURL(item.bookId);
+    let reuse = !!full.visual;
+    function update(checked) {
+      reuse = checked;
+      renderReuseDialog(sheet,{
+        title:item.title, cover, full, reuse,
+        plan:reuse ? full : store.plan({...item,reuse:false}),
+        onChange:update,
+        onClose:() => sheet.close()
+      });
+    }
+    update(reuse);
     return new Promise(resolve => {
-      sheet.addEventListener('close',() => resolve(sheet.returnValue === 'save' ? use.checked : null),{once:true});
+      sheet.addEventListener('close',() => resolve(sheet.returnValue === 'save' ? reuse : null),{once:true});
       sheet.showModal();
     });
   }
@@ -236,6 +218,7 @@ function downloadGroups(items) {
       if (!state.ready && !(await store.ready)) return;
       if (existing(state.items)) {
         const match = existing(state.items);
+        const list = $('#downloadList');
         const row = list.querySelector('[data-download-id="'+CSS.escape(match.id)+'"]');
         if (row) {
           for (let node=row.parentElement;node && node !== list;node=node.parentElement) {
@@ -257,194 +240,143 @@ function downloadGroups(items) {
     const label = mediaType(item.bookId);
     return label === 'Сборник' ? book?.title || item.bookId : label;
   }
-  function statusLine(item) {
-    const text = {ready:'Скачано',downloading:'Загрузка',waiting:'Ждём связи с платой',paused:'Пауза',error:'Ошибка'};
-    return (item.smart ? 'Авто · ' : item.arc ? 'Арка · ' : '')+text[item.status]+' · '+(item.status === 'ready' ? item.total : item.done+' из '+item.total)+
-      ' стр. · '+bytes(item.bytes)+(item.reused ? ' · Общих стр. '+item.reused : '')+
-      (item.ru ? ' · RU '+item.ru+'/'+item.total : '')+
-      (item.error ? ' — '+item.error : '');
+
+  function findItem(id) {
+    return state.items.find(item => item.id === id);
   }
 
-  function itemView(info,item,summary = null) {
+  const stopping = new Set(), erasing = new Set();
+  const changingTranslation = new Set();
+  const actions = {
+    install,
+    read(event) {
+      const href = event.currentTarget.href;
+      dialog.close();
+      if (!$('#reader').hidden) {
+        event.preventDefault();
+        history.replaceState(history.state,'',href);
+        window.dispatchEvent(new Event('panel:reopen'));
+      }
+    },
+    async toggle(id) {
+      const item = findItem(id);
+      if (!item) return;
+      if (item.status !== 'downloading' && item.status !== 'waiting') return start(item);
+      if (item.smart || item.arc) window.PanelSmart?.pause();
+      stopping.add(id);
+      updatePanel();
+      try { await transfers.stop(id); }
+      catch (error) { panelError = error.message; }
+      finally { stopping.delete(id); updatePanel(); }
+    },
+    async toggleTranslation(id) {
+      const item = findItem(id);
+      if (!item || changingTranslation.has(item.bookId)) return;
+      const {bookId} = item;
+      const api = window.PanelTranslations;
+      const paused = api.paused(bookId);
+      if (paused===undefined) return;
+      const title = localBooks.find(book=>book.id===bookId)?.title || item.title;
+      if (paused ? !api.confirmResume(title) :
+          !window.confirm('Остановить перевод всей книги «'+title+'» на плате для всех устройств? Плата может закончить перевод текущей страницы. Загрузка оригиналов продолжится.')) return;
+      panelError = '';
+      changingTranslation.add(bookId);
+      updatePanel();
+      try { await api.setPaused(bookId,!paused); }
+      catch { panelError = 'Не удалось изменить состояние перевода. Проверь связь с платой.'; }
+      finally { changingTranslation.delete(bookId); updatePanel(); }
+    },
+    async erase(id) {
+      const item = findItem(id);
+      if (!item) return;
+      const name = wholeBook(item) ? item.title : item.title+' · '+copyName(item);
+      if (item.status !== 'downloading' && !window.confirm('Удалить «'+name+'» с этого устройства? Остальные загрузки и прогресс сохранятся.')) return;
+      panelError = '';
+      erasing.add(id);
+      updatePanel();
+      if (item.smart || item.arc) window.PanelSmart?.pause();
+      try { await transfers.stop(id,true); }
+      catch (error) { panelError = error.message; }
+      finally { erasing.delete(id); updatePanel(); }
+    }
+  };
+
+  function rowFor(item,label,summary = null,copy = false) {
     const downloading = item.status === 'downloading';
-    const waiting = item.status === 'waiting';
+    const pause = downloading || item.status === 'waiting';
     const ready = item.status === 'ready';
-    const line = make('small');
-    const meter = make('progress');
-    const nav = make('nav');
-    meter.setAttribute('aria-label',item.title);
-    meter.hidden = !downloading && !waiting;
-    meter.max = item.total;
-    info.append(line,meter,nav);
-    if (!summary) info.dataset.downloadId = item.id;
+    const row = {
+      id:item.id, title:item.title, label,
+      hidden:!pause, max:item.total, value:item.done,
+      pause:summary ? undefined : pause,
+      disabled:stopping.has(item.id) || !pause && (!state.ready || !navigator.onLine || !!state.active),
+      erasing:erasing.has(item.id),
+      erase:summary ? undefined : downloading ? 'Отменить' : 'Удалить'
+    };
+    if (summary) {
+      const {ready,active,bytes:size} = copySummary(summary);
+      row.text = 'Готово '+ready+' из '+summary.length+' · '+bytes(size)+
+        (active ? ' · Загрузка '+active.done+' из '+active.total+' стр.' : '');
+      row.hidden = !active;
+      row.max = active?.total ?? item.total;
+      row.value = active?.done ?? null;
+    } else {
+      const prefix = !copy && storedIssue(item) ? copyName(item)+' · ' : '';
+      row.translationPaused = window.PanelTranslations.paused(item.bookId);
+      row.translationDisabled = offline || changingTranslation.has(item.bookId);
+      row.text = prefix + statusLine(item, window.PanelTranslations.status(item.id));
+    }
+    if (downloading && state.background?.id === item.id) {
+      const progress = backgroundProgress(item, transfers.meter);
+      row.text = progress.text;
+      row.max = progress.max ?? row.max;
+      row.value = progress.value;
+    }
+    const layout = !summary && layoutQueue.status(item);
+    if (layout) row.text += ' · '+layout;
+    if (row.translationPaused) row.text += ' · Перевод остановлен';
     if (ready) {
-      const link = make('a');
-      link.append(icon('pages'),'Читать');
-      link.setAttribute('aria-label','Читать · ' + item.title);
-      link.onclick = event => {
-        dialog.close();
-        if (!$('#reader').hidden) {
-          event.preventDefault();
-          history.replaceState(history.state,'',link.href);
-          window.dispatchEvent(new Event('panel:reopen'));
-        }
-      };
-      nav.append(link);
-    } else if (!summary) {
-      const button = make('button','',downloading || waiting ? 'Приостановить' : 'Продолжить');
-      button.onclick = async () => {
-        if (!downloading && !waiting) return start(item);
-        if (item.smart || item.arc) window.PanelSmart?.pause();
-        button.disabled = true;
-        try { await transfers.stop(item.id); }
-        catch (error) { failure(error.message); }
-        finally { button.disabled = false; }
-      };
-      nav.append(button);
+      const book = localBooks.find(b => b.id === item.bookId) || {id:item.bookId};
+      row.href = chapterURL({book,page:item.first,last:item.last});
     }
-    if (!summary) {
-      const erase = make('button','erase');
-      erase.append(icon('trash'),downloading ? 'Отменить' : 'Удалить');
-      erase.onclick = async () => {
-        const name = wholeBook(item) ? item.title : item.title+' · '+copyName(item);
-        if (!downloading && !window.confirm('Удалить «'+name+'» с этого устройства? Остальные загрузки и прогресс сохранятся.')) return;
-        failure();
-        erase.disabled = true;
-        if (item.smart || item.arc) window.PanelSmart?.pause();
-        try { await transfers.stop(item.id,true); }
-        catch (error) { erase.disabled = false; failure(error.message); }
-      };
-      nav.append(erase);
-    }
-    refreshRows.push(current => {
-      const live = current.get(item.id);
-      if (summary) {
-        const {ready,active,bytes:size} = copySummary(summary.map(i => current.get(i.id)));
-        line.textContent = 'Готово '+ready+' из '+summary.length+' · '+bytes(size)+
-          (active ? ' · Загрузка '+active.done+' из '+active.total+' стр.' : '');
-        meter.hidden = !active;
-        if (active) {
-          meter.max = active.total;
-          meter.value = active.done;
-        }
-      } else {
-        line.textContent = (storedIssue(item) && !info.classList.contains('savedCopy') ? copyName(item)+' · ' : '') +
-          statusLine(live);
-        const progress = window.PanelTranslations.status(item.id);
-        if (live.ru < live.done && progress) line.textContent += ' · '+progress;
-        meter.value = live.done;
-      }
-      if (downloading && state.background?.id === item.id) {
-        const progress = transfers.meter;
-        if (progress?.phase === 'network') {
-          line.textContent = 'В фоне · '+bytes(progress.downloaded)+
-            (progress.total ? ' из '+bytes(progress.total) : '');
-          meter.max = progress.total || 1;
-          if (progress.total) meter.value = progress.downloaded;
-          else meter.removeAttribute('value');
-        } else if (progress?.phase === 'processing') {
-          const done = Math.max(live.done,progress.downloaded);
-          line.textContent = 'Сохранение · '+done+' из '+live.total+' стр.';
-          meter.max = live.total;
-          meter.value = done;
-        } else {
-          line.textContent = progress?.phase === 'stopping' ? 'Останавливаем…' : 'Подготовка загрузки…';
-          meter.removeAttribute('value');
-        }
-      }
-      if (ready) {
-        const book = localBooks.find(b => b.id === item.bookId) || {id:item.bookId};
-        nav.querySelector('a').href = chapterURL({book,page:item.first,last:item.last});
-      } else if (!summary && !downloading && !waiting) {
-        nav.firstChild.disabled = !state.ready || !navigator.onLine || !!state.active;
-      }
-    });
+    return row;
   }
 
-  function section(owner,cls,key,title) {
-    const details = make('details',cls);
-    details.dataset.section = cls+':'+key;
-    details.append(make('summary','',title));
-    owner.append(details);
-    return details;
-  }
-  function drawGroup(parent,group,nested = false) {
-    const {items,issue,key,children} = group;
+  function groupFor({items,issue,key,children}) {
     const preferred = issue ? bestCopy(issue.id)?.book.id :
       preferredBook(items.map(i => localBooks.find(b => b.id === i.bookId)).filter(Boolean))?.id;
     const item = items.find(i => i.status === 'ready' && i.bookId === preferred) ||
       items.find(i => i.status === 'ready') || items.find(i => i.status === 'downloading') || items[0];
-    const row = make('div',nested ? 'savedIssue' : 'savedBook');
-    const info = nested ? row : make('div');
-    if (!nested) {
-      const cover = make('img');
-      cover.alt = '';
-      cover.src = 'library/' + item.bookId + '/cover.jpg';
-      row.append(cover,info);
-    }
-    info.append(make('strong','',issue?.title || item.title));
-    itemView(info,item,items.length > 1 ? items : null);
-    if (items.length > 1) {
-      const details = section(info,'savedCopies',key,'Копии · '+items.length);
-      for (const copy of items) {
-        const entry = make('div','savedCopy');
-        entry.append(make('strong','',copyName(copy)+' · стр. '+copy.first+'–'+copy.last));
-        itemView(entry,copy);
-        details.append(entry);
-      }
-    }
-    if (children.length) {
-      const details = section(info,'savedChapters',key,'Сохранённые выпуски · '+children.length);
-      for (const child of children) drawGroup(details,child,true);
-    }
-    parent.append(row);
-  }
-  function renderGroups() {
-    const groups = downloadGroups(state.items);
-    const layout = JSON.stringify(groups.map(g => [
-      g.key,g.items.map(i => [i.id,i.status]),g.children.map(c => [c.key,c.items.map(i => [i.id,i.status])])
-    ]));
-    if (layout !== lastLayout) {
-      const open = new Set([...list.querySelectorAll('details[open]')].map(entry => entry.dataset.section));
-      list.replaceChildren();
-      refreshRows = [];
-      for (const group of groups) drawGroup(list,group);
-      for (const entry of list.querySelectorAll('details')) entry.open = open.has(entry.dataset.section);
-      lastLayout = layout;
-    }
-    const current = new Map(state.items.map(i => [i.id,i]));
-    for (const refresh of refreshRows) refresh(current);
+    const copies = items.length > 1 ? items : [];
+    return {
+      key,
+      cover:store.coverURL(item.bookId),
+      row:rowFor(item,issue?.title || item.title,copies.length ? copies : null),
+      copies:copies.map(copy => rowFor(copy,copyName(copy)+' · стр. '+copy.first+'–'+copy.last,null,true)),
+      children:children.map(groupFor)
+    };
   }
 
   function updatePanel() {
-    const status = $('#downloadStatus');
-    $('#downloadMeter').hidden = !state.ready;
-    $('#downloadHint').hidden = !state.ready || state.items.length > 0;
-    if (!window.isSecureContext) {
-      status.textContent = 'Для установки и чтения без интернета открой Panel по HTTPS.';
-      if (secureAddress.startsWith('https://')) {
-        const link = make('a','','Открыть защищённую версию');
-        link.href = secureAddress;
-        status.append(' ',link);
+    const secure = window.isSecureContext;
+    const notice = !secure ? 'Для установки и чтения без интернета открой Panel по HTTPS.' :
+      !state.ready ? state.error || (state.supported ? 'Подготовка загрузок…' : 'Браузер не поддерживает офлайн-чтение.') :
+      panelNotice(state,transfers.meter,offline);
+    const expanded = new Set([...body.querySelectorAll('details[open][data-section]')].map(entry => entry.dataset.section));
+    renderDownloadPanel(body,{
+      actions, notice, error:panelError,
+      ready:state.ready, used:state.used, available:state.available, limit:state.limit,
+      secureLink:!secure && secureAddress.startsWith('https://') ? secureAddress : undefined,
+      groups:downloadGroups(state.items).map(groupFor),
+      showInstall:secure && !installed.matches && !installedHere,
+      canInstall:!!prompt, help:installHelp
+    });
+    // При появлении сборника сохранённый выпуск переезжает в другую ветку.
+    if (expanded.size) {
+      for (const entry of body.querySelectorAll('details[data-section]:not([open])')) {
+        if (expanded.has(entry.dataset.section)) entry.open = true;
       }
-    } else if (!state.ready) {
-      status.textContent = state.error || (state.supported ? 'Подготовка загрузок…' : 'Браузер не поддерживает офлайн-чтение.');
-    } else {
-      $('#downloadSpace strong').textContent = 'Занято ' + bytes(state.used);
-      $('#downloadSpace span').textContent = 'Доступно ' + bytes(state.available);
-      const usage = $('#downloadMeter progress');
-      usage.max = state.limit;
-      usage.value = state.used;
-      status.textContent = state.background ? ({
-        network:'Можно свернуть Panel. Оставайся в домашней сети до конца передачи.',
-        processing:'Сохраняем страницы для чтения без сети. Можно свернуть Panel.',
-        stopping:'Останавливаем передачу и сохраняем полученные страницы.'
-      }[transfers.meter?.phase] || 'Подключаем фоновую загрузку…') :
-        state.active ? 'Фоновая загрузка недоступна. Оставь Panel открытым.' :
-        state.items.some(i => i.status === 'waiting') ? 'Загрузка продолжится автоматически, когда плата снова будет доступна.' :
-        offline ? 'Нет связи с платой. Скачанное можно читать.' : '';
     }
-    renderGroups();
   }
 
   function publish() {
@@ -460,6 +392,7 @@ function downloadGroups(items) {
     if (dialog.open) updatePanel();
     if (before !== offline) publish();
   }
+  updatePanel();
   window.PanelDownloads = {open,markShelf,saved,pending,action,get offline(){return offline;}};
   addEventListener('online',connection);
   addEventListener('offline',connection);
@@ -468,14 +401,11 @@ function downloadGroups(items) {
   function transferProgress() {
     launch.classList.toggle('busy',!!state.active);
     const active = state.items.find(item => item.id === state.active);
-    const bg = transfers.meter;
-    const ratio = bg?.phase === 'network' && bg.total ? bg.downloaded/bg.total :
-      active ? active.done/active.total : 0;
-    launch.querySelector('span').textContent = active ?
-      (bg?.phase === 'processing' ? 'Сохранение' : Math.floor(ratio*100)+'%') : 'Загрузки';
+    launch.querySelector('span').textContent = launchLabel(active, transfers.meter);
     if (dialog.open) updatePanel();
   }
   addEventListener('panel:transfer',transferProgress);
+  addEventListener('panel:layout-status',() => { if (dialog.open) updatePanel(); });
   addEventListener('panel:translation-status',() => { if (dialog.open) updatePanel(); });
   if (location.hash === '#downloads') {
     history.replaceState(history.state,'',location.pathname+location.search);

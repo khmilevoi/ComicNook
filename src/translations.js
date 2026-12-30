@@ -8,14 +8,33 @@
     body:JSON.stringify(data)});
   function create(store,env) {
     const messages = new Map();
+    const controls = new Map();
+    let controlVersion = 0;
+    const confirmResume = title => env.confirm('Возобновить перевод всей книги «'+title+'» на плате для всех устройств? Это может израсходовать символы DeepL.');
     const confirmRetry = () => env.confirm('Повторить перевод после ошибки? Это может повторно израсходовать лимит символов DeepL.');
     const unavailable = () => env.navigator.onLine === false || env.PanelDownloads?.offline;
     const request = (url,options) => env.fetch(url,{redirect:'error',cache:'no-store',
       signal:AbortSignal.timeout(20000),...options});
+    function updateControl(id,paused) {
+      if (controls.get(id) === paused) return;
+      if (paused === undefined) controls.delete(id);
+      else controls.set(id,paused);
+      env.dispatchEvent(new Event('panel:translation-status'));
+    }
+    async function setPaused(id,paused) {
+      const response = await request(endpoint,post({id,paused}));
+      if (!response.ok) throw Error();
+      const data = await response.json();
+      if (!Array.isArray(data.ready) || !!data.paused!==paused) throw Error();
+      controlVersion++;
+      updateControl(id,paused);
+      refresh(0,true);
+    }
     async function check(id,page,signal) {
       const response = await request(endpoint+'/'+id,{signal});
       if (!response.ok) throw Error();
       const data = await response.json();
+      if (data.paused && !data.ready.includes(page)) return 'paused';
       return ['ready','pending','failed'].find(key => data[key].includes(page));
     }
     async function readImage(response) {
@@ -29,6 +48,7 @@
     async function queue(id,page,signal,retry = false) {
       const response = await request(endpoint,{...post({id,page,...(retry && {retry:true})}),signal});
       if (response.status === 202) return 'pending';
+      if (response.status === 409) return 'paused';
       if (response.status === 429) return 'busy';
       if (response.status === 503) return (await response.json()).status;
       if (response.status !== 200 || !/^image\/jpeg\b/i.test(response.headers.get('Content-Type'))) return 'failed';
@@ -53,6 +73,7 @@
         if (!response.ok) return;
         knownStatus = await response.json();
       }
+      if (knownStatus.paused) return;
       const {ready,pending,failed} = knownStatus;
       if (![ready,pending,failed].every(Array.isArray)) return;
       const known = new Set([...ready,...pending,...failed]);
@@ -109,7 +130,8 @@
         const {id,first,last} = issue;
         const response = await request(endpoint+'/'+id);
         if (!response.ok) return;
-        const {ready,pending,failed} = await response.json();
+        const {ready,pending,failed,paused} = await response.json();
+        if (paused) return;
         if (![ready,pending,failed].every(Array.isArray) || reading!==issue ||
             !issue.loaded || issue.deadline==null || unavailable() || !visible()) return;
         const current = issue.page;
@@ -140,11 +162,12 @@
     // Ask only about local titles, never the entire server library.
     let checkRepairs = true;
     async function sync() {
+      const version = controlVersion;
       const snapshot = store.snapshot();
       if (unavailable() || !snapshot.ready || env.document?.hidden) return;
       const books = new Map();
       for (const item of snapshot.items) {
-        if (item.ru >= (item.done ?? item.total) && !(checkRepairs && item.ru)) continue;
+        if (item.ru >= (item.done ?? item.total) && !checkRepairs && item.status!=='downloading') continue;
         if (!books.has(item.bookId)) books.set(item.bookId,[]);
         books.get(item.bookId).push(item);
       }
@@ -158,6 +181,7 @@
         if (response.headers.get('X-Panel-Translation')==='disabled') disabled = true;
         Object.assign(catalog,await response.json());
       }
+      if (version!==controlVersion) return;
       checkRepairs = false;
       const smartIds = !disabled && snapshot.items.some(i=>i.smart) && env.PanelSmart?.windowIds?.();
       for (const [id,items] of books) {
@@ -169,7 +193,11 @@
           env.dispatchEvent(new Event('panel:translation-status'));
         };
         try {
-          const {ready=[],pending=[],failed=[],revisions={}} = catalog[id] || {};
+          const {ready=[],pending=[],failed=[],revisions={},paused=false} = catalog[id] || {};
+          if (version!==controlVersion) return;
+          const active = pending.length || failed.length || items.some(item =>
+            item.ru<item.total && (ready.length || item.ru || item.smart && !disabled && catalog[id]));
+          updateControl(id,paused || (active ? false : undefined));
           const revision = n => /^[a-f0-9]{64}$/.test(revisions[n]) ? revisions[n] : undefined;
           const needed = n => !store.translated(id,n) ||
             (revision(n) && store.translationRevision(id,n)!==revision(n));
@@ -178,11 +206,22 @@
               const selected = () => env.PanelSmart.windowIds().has(item.issueId);
               await smart(item,null,selected,catalog[id]).catch(() => {});
             }
-            const within = n => n>=item.first && n<=item.last && store.has(id,n) && needed(n);
+            const requested = n => n>=item.first && n<=item.last && needed(n);
+            const within = n => requested(n) && store.has(id,n);
             for (const n of ready) if (within(n)) owned.add(n);
-            const waiting = pending.some(within);
-            if (waiting) delay = 8000;
-            message(waiting ? 'Готовим перевод' : failed.some(within) ? 'Ошибка перевода' : '',item);
+            // Перевод может опережать загрузку оригиналов. Для повтора показываем
+            // только те страницы с ошибкой, которые уже можно открыть на устройстве.
+            const status = [];
+            if (!paused && pending.some(requested)) {
+              delay = 8000;
+              status.push('Готовим перевод');
+            }
+            const errors = [...new Set(failed.filter(within))].sort((a,b)=>a-b);
+            if (errors.length) {
+              const rest = errors.length>3 ? ' и ещё '+(errors.length-3) : '';
+              status.push('Ошибка перевода на стр. '+errors.slice(0,3).join(', ')+rest);
+            }
+            message(status.join(' · '),item);
           }
           // Give original downloads first use of the device's remaining space.
           for (const n of owned) {
@@ -224,7 +263,8 @@
       },delay);
       timer.unref?.();
     }
-    return {path,image,queue,check,confirmRetry,sync,watch,resume,smart,refresh,status:id => messages.get(id)};
+    return {path,image,queue,check,confirmRetry,sync,watch,resume,smart,refresh,status:id => messages.get(id),
+      setPaused,confirmResume,paused:id => controls.get(id)};
   }
   if (typeof module !== 'undefined') { module.exports={create};return; }
   const api = root.PanelTranslations = create(root.PanelOffline,root);

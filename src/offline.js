@@ -9,8 +9,15 @@
   const noSpace = 'Недостаточно места. Удали ненужные загрузки и продолжи.';
   const unavailable = 'Для загрузок нужен HTTPS и браузер с поддержкой офлайн-режима.';
   const bookID = /^[a-z0-9][a-z0-9-]{0,80}$/;
+  // У короткой истории King Mob титульный рисунок на второй странице.
+  const coverURL = id => 'library/'+id+(id === 'the-invisibles-king-mob' ? '/2.jpg?cover' : '/cover.jpg');
   const pageKey = (bookId,n) => bookId + '/' + n;
   const ruKey = (bookId,n) => 'ru:' + pageKey(bookId,n);
+  const panelVersion = 'jev-1.16.0:layout-2';
+  const sha256 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+  // Keep the original JPEG hash across optional WebP compression without
+  // holding a second image or changing the blob interface used by the worker.
+  const originalHashes = new WeakMap();
   const initial = () => ({items:[],sizes:new Map(),aliases:new Map()});
   const physical = (data,key) => data.sizes.has(key) ? key : data.aliases?.get(key);
   const present = (data,key) => data.sizes.has(physical(data,key));
@@ -145,6 +152,28 @@
     } catch { /* Invalid metadata must not prevent reading the image. */ }
   }
 
+  function validatePanels(boxes) {
+    const unit = v => Number.isFinite(v) && v>=0 && v<=1;
+    if (!Array.isArray(boxes) || !boxes.length || boxes.length>128) return;
+    const result = [];
+    for (const box of boxes) {
+      if (!box) return;
+      const {x,y,w,h,polygon} = box;
+      if (![x,y,w,h].every(unit) || !w || !h || x+w>1.000001 || y+h>1.000001) return;
+      const frame = {x,y,w,h};
+      if (polygon!==undefined) {
+        if (!Array.isArray(polygon) || polygon.length<3 || polygon.length>64) return;
+        frame.polygon = [];
+        for (const point of polygon) {
+          if (!Array.isArray(point) || point.length!==2 || !unit(point[0]) || !unit(point[1])) return;
+          frame.polygon.push([point[0],point[1]]);
+        }
+      }
+      result.push(frame);
+    }
+    return result;
+  }
+
   async function decodePage(response,n,revision) {
     if (!response.redirected && [500,502,503,504].includes(response.status)) throw new NetworkError();
     if (response.status !== 200 || response.redirected ||
@@ -153,13 +182,18 @@
     }
     const blob = await response.blob();
     if (!blob.size || blob.size > 25*1024**2) throw new DownloadError('Неверный размер страницы '+n+'.');
-    if (revision) {
+    let hex;
+    if (revision || root.crypto?.subtle) {
       const digest = await root.crypto.subtle.digest('SHA-256',await blob.arrayBuffer());
-      const hex = Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
-      if (hex!==revision) throw new DownloadError('Не совпала контрольная сумма перевода.');
+      hex = Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
+      if (revision && hex!==revision) throw new DownloadError('Не совпала контрольная сумма перевода.');
     }
     // A codec exception (including TypeError) is not a broken connection.
-    try { return await compress(blob); }
+    try {
+      const saved = await compress(blob);
+      if (!revision && hex) originalHashes.set(saved,hex);
+      return saved;
+    }
     catch { throw new DownloadError('Повреждена страница '+n+'.'); }
   }
 
@@ -242,13 +276,14 @@
       return {...info,numbers:info.numbers.slice()};
     }
     function describe(item) {
-      let done = 0, bytes = 0, reused = 0, reusedBytes = 0, ru = 0;
+      let done = 0, bytes = 0, reused = 0, reusedBytes = 0, ru = 0, panels = 0;
       for (let n=item.first;n<=item.last;n++) {
         const key = pageKey(item.bookId,n);
         const source = physical(state,key);
         const size = state.sizes.get(source);
         if (!size) continue;
         done++;
+        if (savedPanels(state,source)) panels++;
         bytes += size;
         if (translated(item.bookId,n)) {
           ru++;
@@ -262,7 +297,7 @@
       const error = done === total || running || retry ? '' : item.error || failures.get(item.id) || '';
       const status = done === total ? 'ready' : running ? 'downloading' : retry ? 'waiting' : error ? 'error' : 'paused';
       if (status === 'waiting') info.retry = {...retry};
-      return {...info,status,done,total,bytes,reused,reusedBytes,error,ru};
+      return {...info,status,done,total,bytes,reused,reusedBytes,error,ru,panels};
     }
     function snapshot() {
       const bytes = used(state);
@@ -363,6 +398,56 @@
       pages.put(blob,key);
       data.aliases?.delete(key);
       data.sizes.set(key,blob.size);
+      (data.panelPages ??= new Map()).set(key,{token:nonce(),sha256:originalHashes.get(blob)});
+    }
+
+    // A layout belongs to the bytes displayed by the reader. A visual
+    // alias uses the source page, even after its original range is removed.
+    function savedPanels(data,key) {
+      const record = data.panelPages?.get(key);
+      if (record?.version===panelVersion && sha256(record.hash) &&
+          (!record.sha256 || record.sha256===record.hash)) return record.panels;
+    }
+    function targetFor(data,key) {
+      if (!key || !data.sizes.has(key) || key.startsWith('ru:')) return;
+      const [bookId,n] = key.split('/');
+      const record = data.panelPages?.get(key);
+      // Older downloads have no original hash. Their first re-download
+      // always replaces this sentinel, including identical-length images.
+      return {bookId,page:+n,token:record?.token ?? 'legacy:'+key,sha256:record?.sha256};
+    }
+    function panelTarget(bookId,n) {
+      return targetFor(state,physical(state,pageKey(bookId,n)));
+    }
+    function pagePanels(bookId,n) {
+      const key = physical(state,pageKey(bookId,n));
+      if (key && state.sizes.has(key)) return validatePanels(savedPanels(state,key));
+    }
+    function missingPanels() {
+      const missing = [];
+      for (const key of state.sizes.keys()) {
+        if (key.startsWith('ru:') || savedPanels(state,key)) continue;
+        missing.push(targetFor(state,key));
+      }
+      return missing;
+    }
+    async function storePagePanels(target,response,replace = false) {
+      const panels = validatePanels(response?.panels);
+      if (!target || !panels || response.version!==panelVersion || !sha256(response.sha256)) return false;
+      const {bookId,page,token} = target;
+      const key = pageKey(bookId,page);
+      const hash = response.sha256;
+      if (!await ready) return false;
+      let saved = false;
+      await commit(data => {
+        const current = targetFor(data,key);
+        if (!current || current.token!==token || (current.sha256 && current.sha256!==hash) ||
+            (!replace && savedPanels(data,key))) return;
+        (data.panelPages ??= new Map()).set(key,{token,sha256:current.sha256,hash,version:panelVersion,panels});
+        saved = true;
+      });
+      if (saved) announce?.();
+      return saved;
     }
 
     // Translations belong to the requested edition, never to a visual alias.
@@ -370,17 +455,18 @@
     const translationRevision = (bookId,n) => state.revisions?.get(ruKey(bookId,n));
     const translationDialogues = (bookId,n) => state.dialogues?.get(ruKey(bookId,n));
     const pageDialogues = (bookId,n) => state.dialogues?.get(pageKey(bookId,n));
-    async function storePageDialogues(bookId,n,boxes) {
+    async function storePageDialogues(bookId,n,boxes,token) {
       const key = pageKey(bookId,n);
       if (!await ready || !has(bookId,n)) return;
       await commit(data => {
+        if (token && targetFor(data,physical(data,key))?.token!==token) return;
         if (present(data,key) && data.items.some(item =>
           item.bookId===bookId && item.first<=n && n<=item.last)) {
           (data.dialogues ??= new Map()).set(key,boxes);
         }
       });
     }
-    async function storeTranslation(bookId,n,response,revision) {
+    async function storeTranslation(bookId,n,response,revision,token) {
       if (!await ready || !has(bookId,n)) return;
       const previous = translationRevision(bookId,n);
       if (translated(bookId,n) && (!revision || previous===revision)) return;
@@ -390,6 +476,7 @@
       let added = 0, saved = false;
       await commit((data,pages) => {
         const key = ruKey(bookId,n);
+        if (token && targetFor(data,physical(data,pageKey(bookId,n)))?.token!==token) return;
         if ((data.sizes.has(key) && !revision) || data.revisions?.get(key)!==previous ||
             !present(data,pageKey(bookId,n)) ||
             !data.items.some(x => x.bookId === bookId && n >= x.first && n <= x.last)) return;
@@ -686,6 +773,7 @@
             if (data.items.some(x => x.bookId === bookId && +n >= x.first && +n <= x.last)) continue;
             released += data.sizes.get(key);
             data.sizes.delete(key);
+            data.panelPages?.delete(key);
             pages.delete(key);
           }
         },() => { free += released; });
@@ -697,9 +785,10 @@
         throw new Error(message(err,'Не удалось удалить загрузку.'));
       }
     }
-    return {ready,snapshot,subscribe,download,cancel,pauseRetry,remove,has,refresh,plan,pinArc,
+    return {ready,snapshot,subscribe,download,cancel,pauseRetry,remove,has,refresh,plan,pinArc,coverURL,
       translated,translationRevision,translationDialogues,readDialogues,storeTranslation,
       validateDialogues,pageDialogues,storePageDialogues,
+      panelVersion,validatePanels,panelTarget,pagePanels,missingPanels,storePagePanels,
       background,beginBackground,storeBackground,requestPause,finishBackground};
   }
 
@@ -764,7 +853,7 @@
     supported,start,canReuse,estimate:() => nav.storage?.estimate?.(),
     exclusive,
     // The worker caches this small thumbnail separately from numbered pages.
-    cover:(id,signal) => fetch('library/'+id+'/cover.jpg',{signal,redirect:'error'}).catch(() => {}),
+    cover:(id,signal) => fetch(coverURL(id),{signal,redirect:'error'}).catch(() => {}),
     announce:() => updates?.postMessage('changed')
   });
   const refresh = () => panel.refresh().catch(() => {});

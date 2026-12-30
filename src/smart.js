@@ -37,7 +37,7 @@ import { issueChoice } from './downloads.js';
             first,last,title:issue.title,issueId:id,reuse:false,...(pinned.has(id) ? {arc:true} : {smart:true})};
           jobs.push({item,key:arc.key,title:arc.title});
         }
-        if (smart && seen.size === 3) break;
+        if (smart && seen.size === 5) break;
       }
       return jobs;
     });

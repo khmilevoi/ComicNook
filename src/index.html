@@ -251,14 +251,7 @@ details[open].altEditions>summary:after,details[open].savedCopies>summary:after,
 }
 .progress{position:absolute;bottom:0;left:0;width:100%;height:4px;background:#1714108f}
 .progress span{display:block;height:100%;background:#ff492a}
-.issueProgress{position:absolute;left:8px;bottom:9px;padding:5px 8px 7px;border-radius:6px;overflow:hidden;background:#151513f5;color:white;box-shadow:0 1px 5px #0005;font:700 12px/1.2 var(--sans);font-variant-numeric:tabular-nums;white-space:nowrap}
-.issueProgress:after{content:'';position:absolute;inset:auto 0 0;height:3px;background:linear-gradient(to right,#64e3a8 var(--completed),#ffffff4d var(--completed))}
-.list .issueProgress{left:4px;bottom:4px;padding:4px 5px 6px;font-size:11px}
-.list .issueProgress span{display:none}
-.list .issueProgress:has(~.flags){bottom:32px}
-@container (max-width:160px){
-  .issueProgress:has(~.flags){bottom:44px}
-}
+.issueProgress span{background:#64e3a8}
 .series button .i{width:18px}
 #resume{display:flex;align-items:center;gap:12px;padding:9px 14px 9px 9px;margin:0 0 24px;border:1px solid var(--rule);border-radius:11px;background:#f1ece2}
 #resume img{width:34px;height:48px;object-fit:cover;border-radius:4px}
@@ -286,6 +279,8 @@ body.reading{overflow:hidden;background:#101010;overscroll-behavior:none}
 #frameStatus .i{display:block;width:19px;height:19px}
 @media(prefers-reduced-motion:no-preference){#frameStatus .loadingIcon{animation:spin 1s linear infinite}}
 #frameStatus{color:#ff9b86}
+#refinePage[aria-busy=true]{color:#ffb164;opacity:1;background:#392620}
+@media(prefers-reduced-motion:no-preference){#refinePage[aria-busy=true] .i{animation:spin 1.4s linear infinite}}
 #openReaderSettings[aria-expanded=true]{background:#343434;color:#ff927a}
 #readerSettings{
   --offset:calc(60px + env(safe-area-inset-top));
@@ -583,39 +578,15 @@ body.reading{overflow:hidden;background:#101010;overscroll-behavior:none}
   <h2 id="readerTitle"></h2>
   <button id="readerChapters" aria-label="Оглавление тома" aria-haspopup="dialog" hidden><span><strong></strong><small></small></span><svg class="i"><use href="#chevron"/></svg></button>
   <span id="frameStatus" role="status"></span>
+  <button id="refinePage" aria-label="Уточнить разметку и перевод" title="Уточнить разметку и перевод" hidden>
+   <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8V3h5m8 0h5v5M3 16v5h5m8 0h5v-5"/><circle cx="11" cy="11" r="4.5"/><path d="m14.5 14.5 3 3"/></svg>
+  </button>
   <button id="openReaderSettings" aria-label="Настройки чтения" title="Настройки чтения" aria-haspopup="dialog" aria-controls="readerSettings" aria-expanded="false">
    <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 2h4l.6 2.5 2.6 1.5 2.5-.7 2 3.4-1.9 1.8v3l1.9 1.8-2 3.4-2.5-.7-2.6 1.5L14 22h-4l-.6-2.5L6.8 18l-2.5.7-2-3.4 1.9-1.8v-3L2.3 8.7l2-3.4 2.5.7 2.6-1.5Z"/><circle cx="12" cy="12" r="3.3"/></svg>
   </button>
   <button id="expand" aria-label="Полный экран" title="Полный экран"><svg class="i"><use href="#full"/></svg></button>
  </div>
- <dialog id="readerSettings" aria-labelledby="readerSettingsTitle">
-  <div class="row"><h2 id="readerSettingsTitle">Настройки чтения</h2><button class="close" aria-label="Закрыть"><svg class="i"><use href="#cross"/></svg></button></div>
-  <label>Режим чтения
-   <select id="readingMode" autofocus>
-    <option value="page">Страница</option>
-    <option value="width">По ширине</option>
-    <option value="panels">По кадрам</option>
-   </select>
-   <svg class="i" aria-hidden="true"><use href="#chevron"/></svg>
-  </label>
-  <label>Переход между кадрами
-   <select id="readingMotion" aria-describedby="motionHint">
-    <option value="instant" selected>Без анимации</option>
-    <option value="cinematic">Растворение</option>
-    <option value="smooth">Плавный сдвиг</option>
-   </select>
-   <svg class="i" aria-hidden="true"><use href="#chevron"/></svg>
-  </label>
-  <div id="motionHint">
-   <p class="shift">Если кадры далеко друг от друга или сильно отличаются по размеру, они сменяются сразу.</p>
-   <p class="reduced">На устройстве включено уменьшение движения. Переходы будут без анимации.</p>
-  </div>
-  <label class="dialogueOption">Умное приближение диалогов<input id="smartDialogues" type="checkbox" checked></label>
-  <div id="dialogueOptions">
-   <label class="dialogueOption">Плавное движение между репликами<input id="dialogueMotion" type="checkbox" aria-describedby="dialogueMotionHint" checked></label>
-   <p id="dialogueMotionHint">Приближение и переходы между репликами настраиваются отдельно от смены кадров.</p>
-  </div>
- </dialog>
+ <dialog id="readerSettings" aria-labelledby="readerSettingsTitle"></dialog>
  <div id="paper" tabindex="-1" aria-label="Смахни для смены страницы, нажми для показа или скрытия меню">
   <img id="pageImage" alt="" draggable="false">
   <div id="pageFail" hidden><p role="status">Не удалось загрузить страницу</p><button id="retry" class="primary">Повторить</button><button id="savedPages" class="primary" hidden>Открыть загрузки</button></div>
@@ -650,43 +621,10 @@ body.reading{overflow:hidden;background:#101010;overscroll-behavior:none}
  <div id="chapterFilters" role="group" aria-label="Серии в томе"></div>
  <div id="chapters"></div>
 </dialog>
-<dialog id="reuseDialog" aria-labelledby="reuseTitle" aria-describedby="planNote">
- <form method="dialog">
-  <div class="row"><h2 id="reuseTitle">Скачать на устройство</h2><button class="close" type="button" aria-label="Закрыть"><svg class="i"><use href="#cross"/></svg></button></div>
-  <div class="planBook"><img alt=""><div><strong></strong><p id="planTotal"></p></div></div>
-  <dl aria-live="polite">
-   <div id="planSaved"><dt>Уже на устройстве</dt><dd></dd></div>
-   <div id="planShared" class="sharedCount"><dt>Общие страницы</dt><dd></dd></div>
-   <div id="planNeeded"><dt>Осталось скачать</dt><dd></dd></div>
-  </dl>
-  <label id="planVisual"><input id="useShared" type="checkbox" checked><span>Использовать похожие страницы из других изданий</span></label>
-  <p id="planNote"></p>
-  <button id="downloadMissing" class="primary" value="save"></button>
-  <button class="cancelPlan" value="cancel">Отмена</button>
- </form>
-</dialog>
+<dialog id="reuseDialog" aria-labelledby="reuseTitle" aria-describedby="planNote"></dialog>
 <dialog id="downloads" aria-labelledby="downloadTitle">
  <div class="row"><h2 id="downloadTitle">Загрузки</h2><button class="close" aria-label="Закрыть"><svg class="i"><use href="#cross"/></svg></button></div>
- <div class="downloadBody">
-  <div class="smart">Загрузки арок
-   <button id="smartPause" type="button" hidden>Приостановить</button>
-   <button id="smartResume" type="button" hidden>Возобновить</button>
-  </div>
-  <p class="smartInfo">Выбери режим в каждой арке. «По три» заменяет прочитанные выпуски следующими. «Целиком» сохраняет все доступные выпуски. Для загрузки оставь Panel открытым.</p>
-  <small id="smartStatus" role="status"></small>
-  <div id="downloadMeter">
-   <div id="downloadSpace"><strong></strong><span></span></div>
-   <progress aria-label="Место для загрузок"></progress>
-  </div>
-  <p id="downloadStatus" role="status"></p>
-  <p id="downloadError" class="error" role="alert" hidden></p>
-  <p id="downloadHint"><strong>Читай без интернета</strong>В меню «…» на обложке выбери «Скачать книгу» или «Скачать выпуск». Здесь появятся сохранённые копии.</p>
-  <div id="downloadList"></div>
-  <div id="installPanel">
-   <button id="installApp" hidden class="primary"><svg class="i"><use href="#installIcon"/></svg>Установить Panel</button>
-   <details><summary>Как установить Panel</summary><p id="installHelp"></p></details>
-  </div>
- </div>
+ <div class="downloadBody"></div>
 </dialog>
 <dialog id="actions" aria-labelledby="bookName">
  <div class="editTop"><div><h2 id="bookName"></h2><p class="meta"></p></div><button class="close" aria-label="Закрыть"><svg class="i"><use href="#cross"/></svg></button></div>

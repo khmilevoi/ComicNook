@@ -1,16 +1,20 @@
 const {execFile} = require('node:child_process');
-const {createHash} = require('node:crypto');
-const {existsSync,lstatSync,mkdirSync,accessSync,constants,readFileSync} = require('node:fs');
+const {createHash,randomUUID} = require('node:crypto');
+const {existsSync,lstatSync,mkdirSync,accessSync,constants,readFileSync,renameSync,rmSync,
+  writeFileSync} = require('node:fs');
 const {readFile} = require('node:fs/promises');
 const {dirname,join,resolve} = require('node:path');
 const {DatabaseSync} = require('node:sqlite');
 const {idOK} = require('./client.js');
+const reviewed = require('./reviewed.cjs');
 
-function runWorker(input,output,signal,detectOnly=false) {
+function runWorker(input,output,signal,detailed=false,detectOnly=false) {
   const python = process.env.PANEL_TRANSLATION_PYTHON || 'python3';
   const worker = process.env.PANEL_TRANSLATION_WORKER || join(__dirname,'../translation/worker.py');
   return new Promise((ok,fail)=>{
-    const args = detectOnly ? ['--dialogues',input,output] : [input,output];
+    const args = [input,output];
+    if (detectOnly) args.unshift(detailed?'--refine-dialogues':'--dialogues');
+    else if (detailed) args.unshift('--refine');
     const env = {...process.env};
     if (detectOnly) {
       delete env.DEEPL_AUTH_KEY;
@@ -36,20 +40,29 @@ function bounds({x,y,w,h}) {
   return {x,y,w,h};
 }
 
-function readGeometry(marker,hash) {
+function geometry(dialogues) {
+  if (!Array.isArray(dialogues) || dialogues.length>512) throw Error('invalid');
+  // Whitelist only numeric geometry, never OCR text or other worker data.
+  return dialogues.map(box=>box.bubble===undefined ? bounds(box) :
+    {...bounds(box),bubble:bounds(box.bubble)});
+}
+
+function readGeometry(marker,hash,counts) {
   try {
     const stat = lstatSync(marker,{throwIfNoEntry:false});
     if (!stat?.isFile() || stat.size>65536) return;
-    const {sha256,dialogues} = JSON.parse(readFileSync(marker,'utf8'));
-    if (!Array.isArray(dialogues) || dialogues.length>512 || sha256!==hash) return;
-    // Whitelist only numeric geometry, never OCR text or other worker data.
-    return dialogues.map(box=>box.bubble===undefined ? bounds(box) :
-      {...bounds(box),bubble:bounds(box.bubble)});
+    const {sha256,dialogues,recognized,translated} = JSON.parse(readFileSync(marker,'utf8'));
+    if (sha256!==hash) return;
+    const boxes = geometry(dialogues);
+    if (counts) {
+      if (Number.isSafeInteger(recognized) && recognized>=0) counts.recognized = recognized;
+      if (Number.isSafeInteger(translated) && translated>=0) counts.translated = translated;
+    }
+    return boxes;
   } catch { /* Older and repaired images remain readable without geometry. */ }
 }
 
-function dialogueHeader(path,image) {
-  const boxes = readGeometry(path+'.dialogues.json',createHash('sha256').update(image).digest('hex'));
+function dialogueHeader(boxes) {
   if (!boxes?.length) return;
   const rich = JSON.stringify(boxes);
   if (rich.length<=3072) return rich;
@@ -57,15 +70,22 @@ function dialogueHeader(path,image) {
   if (compact.length<=3072) return compact;
 }
 
+function refinement() {
+  return {algorithm:'tiles-context-v1',before:{dialogues:null,revision:null},
+    after:{dialogues:null,revision:null,recognized:null,translated:null}};
+}
+
 module.exports = function translations(catalogPath,readCatalog,options={}) {
   const dir = options.dir ?? process.env.PANEL_TRANSLATION_DIR;
   const keyFile = options.keyFile ?? process.env.DEEPL_AUTH_KEY_FILE;
   const enabled = keyFile || options.run || process.env.DEEPL_AUTH_KEY;
-  if (!dir || !catalogPath) return {handle:(_,res)=>json(res,503,{status:'disabled'}),close(){}};
+  if (!dir || !catalogPath) return {handle:(_,res)=>json(res,503,{status:'disabled'}),
+    refine:async()=>({...refinement(),error:'disabled'}),close(){}};
   const root = resolve(dirname(catalogPath));
   const cache = resolve(dir);
+  const manual = reviewed(root,cache,geometry);
   const run = options.run || runWorker;
-  const detect = options.detect || ((input,dest,signal)=>runWorker(input,dest,signal,true));
+  const detect = options.detect || ((input,dest,signal,detailed)=>runWorker(input,dest,signal,detailed,true));
   mkdirSync(cache,{recursive:true,mode:0o700});
   const db = new DatabaseSync(join(cache,'queue.sqlite'));
   // A single owner for this directory. The marks DB remains independent.
@@ -74,9 +94,12 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
       "CREATE TABLE IF NOT EXISTS jobs(id TEXT,n INTEGER,stamp TEXT,state TEXT,hash TEXT,error TEXT,PRIMARY KEY(id,n));"+
       "CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);"+
       "CREATE TABLE IF NOT EXISTS attempts(hash TEXT PRIMARY KEY,error TEXT);"+
+      "CREATE TABLE IF NOT EXISTS paused_books(id TEXT PRIMARY KEY);"+
       "UPDATE jobs SET state='queued' WHERE state='running'; COMMIT");
   } catch (e) { db.close();throw e; }
-  const next = db.prepare("SELECT * FROM jobs WHERE state='queued' ORDER BY rowid LIMIT 1");
+  const paused = db.prepare('SELECT 1 FROM paused_books WHERE id=?');
+  const runnable = "state='queued' AND id NOT IN (SELECT id FROM paused_books)";
+  const next = db.prepare("SELECT * FROM jobs WHERE "+runnable+" ORDER BY rowid LIMIT 1");
   const get = db.prepare('SELECT * FROM jobs WHERE id=? AND n=?');
   // Only the most recently requested foreground page jumps the queue.
   // Never interrupt a running call, requeue a failure or discard earlier work.
@@ -85,12 +108,13 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
     if (foreground) {
       const current = get.get(foreground.id,foreground.n);
       foreground = undefined;
-      if (current?.state==='queued') return current;
+      if (current?.state==='queued' && !paused.get(current.id)) return current;
     }
     return next.get();
   }
   const list = db.prepare('SELECT * FROM jobs WHERE id=? ORDER BY n');
   const schedule = db.prepare("INSERT OR REPLACE INTO jobs VALUES(?,?,?,'queued',NULL,NULL)");
+  const unschedule = db.prepare("DELETE FROM jobs WHERE id=? AND n=? AND stamp=? AND state='queued'");
   const update = db.prepare('UPDATE jobs SET state=?,hash=?,error=? WHERE id=? AND n=? AND stamp=?');
   const claim = db.prepare("INSERT OR IGNORE INTO attempts VALUES(?,'interrupted')");
   const attempted = db.prepare('SELECT error FROM attempts WHERE hash=?');
@@ -117,6 +141,17 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
     } catch { return null; }
   }
   let busy = false,paidDrain = false,blocked,blockedVersion;
+  // Only delay the next translation. A failed page keeps its durable claim,
+  // while standalone geometry remains available during the provider outage.
+  const scheduleResume = options.scheduleResume || setTimeout;
+  let cooldown,delay = 30000;
+  function deferTranslations() {
+    cooldown = scheduleResume(()=>{
+      cooldown = undefined;
+      kick();
+    },delay);
+    delay = Math.min(delay*2,300000);
+  }
   function canTranslate() {
     if (!enabled) return;
     const version = credentialVersion();
@@ -128,9 +163,11 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
   // Share the CPU slot with translation and coalesce repeated polls for the same file.
   const pending = new Map(), recent = new Map();
   const geometryFile = hash=>join(cache,hash+'.geometry.json');
-  function dialogues(res,{id,page:n,...extra}) {
+  async function dialogues(res,{id,page:n,...extra}) {
     if (Object.keys(extra).length || !idOK(id) || !Number.isSafeInteger(n) ||
         n<1 || !(readCatalog()?.get(id)>=n)) return json(res,400,{status:'invalid'});
+    const page = await manual.page(id,n);
+    if (page) return json(res,200,{dialogues:page.dialogues});
     const version = stamp(id,n);
     if (!version) return json(res,404,{status:'missing'});
     const job = get.get(id,n);
@@ -171,16 +208,114 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
     }
   }
 
+  // Manual refinements use the same CPU slot as ordinary work. They must never
+  // replay on restart or hide an existing translation while a new one is built.
+  const refinements = new Map();
+  function refine({id,page:n,sha256:hash}) {
+    if (!idOK(id) || !Number.isSafeInteger(n) || n<1 || !/^[a-f0-9]{64}$/.test(hash) ||
+        !(readCatalog()?.get(id)>=n)) return Promise.reject(Error('invalid'));
+    const key = id+'/'+n+':'+hash;
+    if (refinements.has(key)) return refinements.get(key).promise;
+    if (signal.signal.aborted || refinements.size>=4) return Promise.reject(Error('busy'));
+    const request = {...Promise.withResolvers(),id,n,hash};
+    refinements.set(key,request);
+    kick(false);
+    return request.promise;
+  }
+  const digest = data=>createHash('sha256').update(data).digest('hex');
+  async function improve({id,n,hash}) {
+    const page = await manual.page(id,n);
+    if (page) {
+      if (page.source!==hash) throw Error('invalid');
+      const {dialogues,revision} = page;
+      return {algorithm:'reviewed',before:{dialogues,revision},after:{dialogues,revision}};
+    }
+    const version = stamp(id,n);
+    const input = file(id,n);
+    const valid = ()=>!signal.signal.aborted && version && stamp(id,n)===version &&
+      readCatalog()?.get(id)>=n;
+    if (!version || digest(await readFile(input))!==hash || !valid()) throw Error('invalid');
+    const result = refinement();
+    const {before,after} = result;
+    const target = output(hash);
+    before.dialogues = readGeometry(geometryFile(hash),hash) ?? null;
+    if (existsSync(target)) before.revision = digest(await readFile(target));
+    if (!valid()) throw Error('invalid');
+    const keyVersion = canTranslate();
+    const skip = paused.get(id) ? 'paused' : !keyVersion ? 'disabled' : blocked || (cooldown && 'unavailable');
+    const name = randomUUID();
+    const marker = geometryFile(name);
+    const tmp = output(name);
+    try {
+      if (skip) {
+        await detect(input,marker,signal.signal,true);
+        result.error = skip;
+      } else {
+        // Guard any ordinary queued job for this source against a second charge.
+        claim.run(hash);
+        try {
+          await run(input,tmp,signal.signal,true);
+          if (!lstatSync(tmp,{throwIfNoEntry:false})?.size) throw Error('processing');
+        } catch (e) {
+          if (signal.signal.aborted) throw Error('interrupted',{cause:e});
+          result.error = workerFailure(e,keyVersion,true);
+          record.run(result.error,hash);
+        }
+      }
+      if (!valid()) throw Error('invalid');
+      after.dialogues = readGeometry(marker,hash,after) ?? null;
+      if (!after.dialogues) return {...result,error:result.error || 'processing'};
+      renameSync(marker,geometryFile(hash));
+      recent.set(id+'/'+n+':'+version,{hash});
+      if (recent.size>128) recent.delete(recent.keys().next().value);
+      if (result.error) return result;
+      const revision = digest(await readFile(tmp));
+      if (!valid()) throw Error('invalid');
+      readGeometry(tmp+'.dialogues.json',revision,after);
+      writeFileSync(tmp+'.dialogues.json',JSON.stringify({sha256:revision,dialogues:after.dialogues}));
+      writeFileSync(tmp+'.sha256',revision+'\n');
+      renameSync(tmp+'.dialogues.json',target+'.dialogues.json');
+      renameSync(tmp,target);
+      renameSync(tmp+'.sha256',target+'.sha256');
+      db.prepare("INSERT OR REPLACE INTO jobs VALUES(?,?,?,'ready',?,NULL)").run(id,n,version,hash);
+      record.run(null,hash);
+      delay = 30000;
+      after.revision = revision;
+      return result;
+    } finally {
+      for (const path of [marker,tmp,tmp+'.dialogues.json',tmp+'.sha256']) rmSync(path,{force:true});
+    }
+  }
+
+  function workerFailure(e,keyVersion,claimed) {
+    const error = ['auth','quota','unavailable','invalid','too_large','interrupted','missing','no_text'].includes(e.message)
+      ? e.message : 'processing';
+    if (error==='unavailable' && claimed) deferTranslations();
+    if (error==='auth' || error==='quota') {
+      blocked = error;
+      blockedVersion = keyVersion;
+      db.prepare("UPDATE jobs SET state='failed',error=? WHERE "+runnable).run(error);
+    }
+    return error;
+  }
+
   async function drain() {
     if (busy || signal.signal.aborted) return;
     busy = true;
     try {
       while (!signal.signal.aborted) {
+        if (refinements.size) {
+          const [key,request] = refinements.entries().next().value;
+          try { request.resolve(await improve(request)); }
+          catch { request.reject(Error('processing')); }
+          finally { refinements.delete(key); }
+          continue;
+        }
         if (pending.size) {
           const [key,request] = pending.entries().next().value;
           const existing = get.get(request.id,request.n);
-          if (paidDrain && existing?.stamp===request.version && existing.state==='queued' &&
-              canTranslate() && !blocked) {
+          if (paidDrain && !cooldown && existing?.stamp===request.version && existing.state==='queued' &&
+              !paused.get(request.id) && canTranslate() && !blocked) {
             // An already scheduled translation publishes geometry before its paid call.
             foreground = existing;
             pending.delete(key);
@@ -189,12 +324,19 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
             continue;
           }
         }
-        if (!paidDrain) break;
+        if (!paidDrain || cooldown) break;
         const job = takeNext();
         if (!job) break;
         const keyVersion = canTranslate();
         if (!keyVersion || blocked) break;
         const {id,n,stamp:version} = job;
+        // An editorial release may have arrived after the job was queued,
+        // even while this process was offline. Never pay for that page.
+        if (await manual.page(id,n)) {
+          unschedule.run(id,n,version);
+          continue;
+        }
+        if (signal.signal.aborted) return;
         const set = (state,hash=null,error=null)=>update.run(state,hash,error,id,n,version);
         set('running');
         let hash,claimed = false;
@@ -203,6 +345,11 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
           const input = file(id,n);
           hash = createHash('sha256').update(await readFile(input)).digest('hex');
           if (signal.signal.aborted) return;
+          // A pause may have arrived during the read, before any billable work.
+          if (paused.get(id)) {
+            set('queued');
+            continue;
+          }
           if (stamp(id,n)!==version) throw Error('invalid');
           if (!existsSync(output(hash))) {
             // Write the guard *before* any possible billable call. Recovery
@@ -212,22 +359,15 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
             set('running',hash);
             await run(input,output(hash),signal.signal);
             if (!existsSync(output(hash))) throw Error('processing');
+            delay = 30000;
             record.run(null,hash);
           }
           set('ready',hash);
         } catch (e) {
           if (signal.signal.aborted) return;
-          const error = ['auth','quota','unavailable','invalid','too_large','interrupted','missing'].includes(e.message)
-            ? e.message : 'processing';
+          const error = workerFailure(e,keyVersion,claimed);
           if (claimed) record.run(error,hash);
           set('failed',hash || null,error);
-          if (['auth','quota','unavailable'].includes(error)) {
-            if (error!=='unavailable') {
-              blocked = error;
-              blockedVersion = keyVersion;
-            }
-            db.prepare("UPDATE jobs SET state='failed',error=? WHERE state='queued'").run(error);
-          }
         }
       }
     } finally {
@@ -270,12 +410,14 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
     return true;
   }
 
-  function manifest(id,limit,pages) {
+  function manifest(id,limit,pages,review) {
     const result = {ready:[],pending:[],failed:[]};
+    if (paused.get(id)) result.paused = true;
     // The catalog can change independently of the queue. Check only jobs
     // indexed under the requested books, never scan the library directory.
-    const jobs = pages ? pages.map(n=>get.get(id,n)) : list.all(id);
+    const jobs = pages ? pages.filter(n=>!review.has(n)).map(n=>get.get(id,n)) : list.all(id);
     for (const job of jobs) {
+      if (review.has(job.n)) continue;
       if (!pages && (job.n>limit || job.stamp!==stamp(id,job.n))) continue;
       const key = job.state==='ready' ? (existsSync(output(job.hash))?'ready':'failed') :
         job.state==='failed' ? 'failed' : 'pending';
@@ -290,15 +432,26 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
         } catch { /* Optional repair metadata must not hide a ready translation. */ }
       }
     }
+    for (const [n,{revision}] of review) {
+      result.ready.push(n);
+      (result.revisions ??= {})[n] = revision;
+    }
+    if (review.size) result.ready.sort((a,b)=>a-b);
     return result;
+  }
+
+  function sendImage(res,image,boxes) {
+    const header = dialogueHeader(boxes);
+    if (header) res.setHeader('X-Panel-Dialogues',header);
+    return res.writeHead(200,{'Content-Type':'image/jpeg','Cache-Control':'no-store',
+      'X-Content-Type-Options':'nosniff','Cross-Origin-Resource-Policy':'same-origin'}).end(image);
   }
 
   async function handle(req,res,body) {
     const fail = code=>json(res,code,{status:'failed'});
     try {
       const post = req.method==='POST';
-      if (post && req.url==='/api/translation/dialogues') return dialogues(res,body ?? {});
-      if (!enabled) return json(res,503,{status:'disabled'});
+      if (post && req.url==='/api/translation/dialogues') return await dialogues(res,body ?? {});
       if (!post && req.url.startsWith('/api/translation?')) {
         const query = new URLSearchParams(req.url.slice(req.url.indexOf('?')));
         const ids = query.get('ids')?.split(',');
@@ -306,8 +459,15 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
             !ids.every(idOK)) return fail(400);
         const limits = readCatalog();
         if (ids.some(id=>!limits.has(id))) return fail(400);
+        const books = [];
+        for (const id of ids) {
+          const limit = limits.get(id);
+          const review = await manual.list(id,limit);
+          books.push([id,manifest(id,limit,null,review)]);
+        }
+        if (!enabled && !books.some(([,book])=>book.ready.length)) return json(res,503,{status:'disabled'});
         res.setHeader('X-Panel-Translation',canTranslate() && !blocked ? 'enabled' : 'disabled');
-        return json(res,200,Object.fromEntries(ids.map(id=>[id,manifest(id,limits.get(id))])));
+        return json(res,200,Object.fromEntries(books));
       }
       const match = !post && /^\/api\/translation\/([a-z0-9-]+)(?:\/([1-9]\d*)\.jpg(?:\?revision=[a-f0-9]{64})?)?$/.exec(req.url);
       if (!post && !match) return fail(404);
@@ -315,10 +475,19 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
       if (!idOK(id)) return fail(400);
       const limit = readCatalog()?.get(id);
       if (!limit) return fail(400);
+      if (post && body.paused!==undefined) {
+        if (!enabled) return json(res,503,{status:'disabled'});
+        if (typeof body.paused!=='boolean' || Object.keys(body).length!==2) return fail(400);
+        if (body.paused) {
+          db.prepare('INSERT OR IGNORE INTO paused_books(id) VALUES(?)').run(id);
+          if (foreground?.id===id) foreground = undefined;
+        } else {
+          db.prepare('DELETE FROM paused_books WHERE id=?').run(id);
+          if (next.get()) kick();
+        }
+        return json(res,200,manifest(id,limit,null,await manual.list(id,limit)));
+      }
       const single = post ? body.pages===undefined : !!match[2];
-      // Cache discovery and image reads need no credentials. Keep this
-      // single-book capability probe distinct from ?ids= cache lookups.
-      if ((post || !single) && !canTranslate()) return json(res,503,{status:'disabled'});
       const pages = post ? (single ? [body.page] : body.pages) : (single ? [Number(match[2])] : null);
       if (pages!==null || post) {
         if (!Array.isArray(pages) || !pages.length || pages.length>4096 ||
@@ -332,12 +501,28 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
         if (body.intent==='smart' && (single || body.retry || body.priority!==undefined)) return fail(400);
         if (body.retry!==undefined && typeof body.retry!=='boolean') return fail(400);
         if (body.priority!==undefined && !pages.includes(body.priority)) return fail(400);
-        const accepted = enqueue(id,pages,body.retry);
+      }
+      if (single) {
+        const page = await manual.page(id,pages[0],true);
+        if (page) {
+          if (!post && req.url.includes('?') && !req.url.endsWith('='+page.revision)) return fail(404);
+          return sendImage(res,page.image,page.dialogues);
+        }
+      }
+      const review = single ? new Map() : await manual.list(id,limit,pages);
+      const remaining = pages?.filter(n=>!review.has(n));
+      // Reviewed pages are readable independently of the paid service. A
+      // regular single-book probe keeps its historical credential check.
+      if (!review.size && (!enabled || (!single && !canTranslate()))) return json(res,503,{status:'disabled'});
+      if (post && remaining.length) {
+        if (!canTranslate()) return json(res,503,{status:'disabled'});
+        if (paused.get(id)) return json(res,409,{status:'paused',paused:true});
+        const accepted = enqueue(id,remaining,body.retry);
         if (typeof accepted==='string') return json(res,503,{status:'failed',error:accepted});
         if (accepted===false) return json(res,429,{status:'busy'});
         if (!accepted) return fail(404);
         const n = single ? body.page : body.priority;
-        if (n && get.get(id,n)?.state==='queued') foreground = {id,n};
+        if (n && !review.has(n) && get.get(id,n)?.state==='queued') foreground = {id,n};
         if (!blocked && next.get()) kick();
       }
       if (single) {
@@ -350,16 +535,15 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
         }
         const path = output(job.hash);
         const image = await readFile(path);
-        const dialogues = dialogueHeader(path,image);
-        if (dialogues) res.setHeader('X-Panel-Dialogues',dialogues);
-        return res.writeHead(200,{'Content-Type':'image/jpeg','Cache-Control':'no-store',
-          'X-Content-Type-Options':'nosniff','Cross-Origin-Resource-Policy':'same-origin'}).end(image);
+        return sendImage(res,image,readGeometry(path+'.dialogues.json',digest(image)));
       }
-      json(res,200,manifest(id,limit,pages));
+      json(res,200,manifest(id,limit,pages,review));
     } catch { fail(503); }
   }
-  return {handle,close() {
+  return {handle,refine,reviewed:manual.page,close() {
+    clearTimeout(cooldown);
     signal.abort();
+    for (const request of refinements.values()) request.reject(Error('interrupted'));
     if (!busy) db.close();
   }};
 };

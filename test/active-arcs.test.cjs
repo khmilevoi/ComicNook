@@ -2,7 +2,7 @@ const {scriptSource} = require('../tools/script-source.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {runInNewContext} = require('node:vm');
-const source = ['issues','order','arcs','active-arcs'].map(name =>
+const source = ['issues','order','book-arcs','arcs','active-arcs'].map(name =>
   scriptSource(name)).join('\n;\n');
 
 function library(data = new Map(), read = new Set()) {

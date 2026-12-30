@@ -1,6 +1,6 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const {detect}=require('../src/dialogues.js');
+const {detect,letterHeight,barcodeLabel}=require('../src/dialogues.js');
 
 function page(){
   const width=500,height=780,data=new Uint8ClampedArray(width*height*4).fill(255);
@@ -15,6 +15,69 @@ function page(){
   }
   return {rect,line,data,read:()=>detect({width,height,data})};
 }
+
+test('barcode labels exclude the ISBN and digits but keep nearby captions on the same line',()=>{
+  for(const red of [true,false]){
+    const {rect,line,data,read}=page();
+    const pixels={width:500,height:780,data};
+    if(red) for(let y=570;y<636;y++) for(let x=65;x<180;x++){
+      data.set([245,38,33,255],4*(y*500+x));
+    }
+    // Alternate dark bars and gaps of one to four modules.
+    let x=75;
+    for(const [i,span] of [...'11132112221212214111132123111111321122212122141111321231111'].entries()){
+      if(i%2===0) rect(x,584,Number(span),38);
+      x+=Number(span);
+    }
+    line(77,576,17);
+    line(77,624,17);
+    line(186,576);
+    const box=(left,top)=>({x:left/500,y:top/780,w:85/500,h:6/780});
+    assert.ok(barcodeLabel(pixels,box(77,576)));
+    assert.ok(barcodeLabel(pixels,box(77,624)));
+    assert.ok(!barcodeLabel(pixels,box(186,576)));
+    assert.ok(!barcodeLabel(pixels,box(77,475)));
+    const boxes=read();
+    assert.equal(boxes.length,1);
+    assert.ok(boxes[0].x*500>175 && boxes[0].x*500<=186);
+  }
+});
+
+test('a caption beside evenly spaced vertical hatching remains readable',()=>{
+  const {rect,line,data,read}=page();
+  line(75,76,17);
+  for(let x=75;x<170;x+=4) rect(x,84,2,38);
+  assert.ok(!barcodeLabel({width:500,height:780,data},{x:75/500,y:76/780,w:85/500,h:6/780}));
+  assert.equal(read().length,1);
+});
+
+test('letter height follows the ink, independent of padding, line count and polarity',()=>{
+  const {line,data,rect}=page();
+  const raster={width:500,height:780,data};
+  line(40,70);
+  assert.equal(letterHeight(raster,{x:40/500,y:70/780,w:50/500,h:6/780}),6/780);
+  line(45,79,8);
+  line(42,88);
+  // One oversized heading should not set the scale for the entire speech.
+  for(let i=0;i<8;i++) rect(40+i*6,48,3,14);
+  const box={x:.05,y:.05,w:.15,h:.1};
+  assert.equal(letterHeight(raster,box),6/780);
+  for(let i=0;i<data.length;i++) data[i]=255-data[i];
+  assert.equal(letterHeight(raster,box),6/780);
+});
+
+test('an empty box, a caption border and isolated noise give no letter height',()=>{
+  const {rect,data}=page();
+  const raster={width:500,height:780,data};
+  const box={x:0,y:0,w:.2,h:.1};
+  assert.equal(letterHeight(raster,box),undefined);
+  rect(4,4,90,2);
+  rect(4,60,90,2);
+  rect(4,4,2,58);
+  rect(92,4,2,58);
+  for(let i=0;i<10;i++) rect(10+i*5,25,1,1);
+  assert.equal(letterHeight(raster,box),undefined);
+});
 
 test('rejects empty pages, isolated marks, and continuous art',()=>{
   const {rect,line,read}=page();
@@ -115,6 +178,38 @@ test('tiny single words need a balloon and repeated strokes',()=>{
   const boxes=read();
   assert.equal(boxes.length,1);
   assert.ok(boxes[0].x*500<34 && (boxes[0].x+boxes[0].w)*500>=47);
+});
+
+test('parallel hatching and reflections do not hide a genuine short caption',()=>{
+  const {rect,line,read,data}=page();
+  for(let i=0;i<12;i++){
+    rect(160+i*5,70,2,7);
+    for(let j=0;j<7;j++) rect(250+i*5+Math.floor(j/2),70+j,2,1);
+  }
+  // Two ranks of identical bars in a small enclosed plate.
+  rect(330,65,58,1);
+  rect(330,89,58,1);
+  rect(330,65,1,25);
+  rect(387,65,1,25);
+  for(const y of [70,80]) for(let i=0;i<9;i++) rect(338+i*5,y,2,6);
+  line(40,70,6);
+  for(let i=0;i<2;i++){
+    const boxes=read();
+    assert.equal(boxes.length,1);
+    assert.ok(boxes[0].x*500<40 && (boxes[0].x+boxes[0].w)*500>=67);
+    for(let j=0;j<data.length;j++) data[j]=255-data[j];
+  }
+});
+
+test('a row embedded in dense shading needs a clear baseline or another line',()=>{
+  const {rect,line,read}=page();
+  line(40,70);
+  line(180,70);
+  for(let i=0;i<10;i++) rect(182+i*5,76,2,1);
+  rect(175,77,65,20);
+  const boxes=read();
+  assert.equal(boxes.length,1);
+  assert.ok(boxes[0].x*500<40);
 });
 
 test('a short fused heading next to a confirmed dialogue remains visible',()=>{

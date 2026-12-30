@@ -43,6 +43,7 @@
         });
         if (!res.ok) throw Error('HTTP '+res.status);
         const remote = new Map(await res.json());
+        flush.analysis = res.headers?.get?.('X-Panel-Analysis')==='1';
         let dirty = false, missing = false;
         for (const book of books) {
           const row = remote.get(book.id) || {};
@@ -105,7 +106,7 @@
       try {
         await flush();
         retryAt = 0;
-        if (token === revision) status('ok');
+        if (token === revision) status('ok',flush.analysis);
         return true;
       } catch {
         // Mobile data can be online even when the home server is unreachable.

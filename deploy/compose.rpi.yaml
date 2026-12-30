@@ -33,6 +33,8 @@ services:
       PANEL_TRANSLATION_PYTHON: /opt/venv/bin/python
       PANEL_TRANSLATION_WORKER: /app/translation/worker.py
       DEEPL_AUTH_KEY_FILE: /run/panel-secrets/deepl.key
+      JEV_API_KEY_FILE: /run/panel-secrets/jev.key
+      JEV_MONTHLY_USD: "5"
       PANEL_CT_ROOT: /opt/comic-translate
       PANEL_CT_MODELS: /opt/models
       PANEL_CT_FONT: /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
@@ -40,6 +42,12 @@ services:
       - ../sync/server.cjs:/app/server.cjs:ro
       - ../sync/client.js:/app/client.js:ro
       - ../sync/translation.cjs:/app/translation.cjs:ro
+      - ../sync/reviewed.cjs:/app/reviewed.cjs:ro
+      - ../sync/analysis.cjs:/app/analysis.cjs:ro
+      - ../sync/jev.cjs:/app/jev.cjs:ro
+      - ../sync/jev-layout.cjs:/app/jev-layout.cjs:ro
+      - ../sync/jev-layout.py:/app/jev-layout.py:ro
+      - ../src/panels.js:/app/panels.js:ro
       - type: bind
         source: ../.secrets
         target: /run/panel-secrets

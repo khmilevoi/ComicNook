@@ -2,7 +2,9 @@ const {scriptSource} = require('../tools/script-source.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {runInNewContext} = require('node:vm');
-const reader = ['bubbles','zoom','reader'].map(scriptSource).join('\n');
+const {validatePanels} = require('../src/offline.js').create({supported:false});
+const reader = ['book-arcs','reviewed-layout','new-x-men','pax-americana-data','pax-americana',
+  'weapon-x-data','weapon-x','arkham-data','editorial','jev','bubbles','zoom','reader'].map(scriptSource).join('\n');
 
 async function openReader(detect, mode = 'panels', movement, dialogues, dialogueMotion, service, arc, options = {}) {
   const elements = {};
@@ -25,7 +27,8 @@ async function openReader(detect, mode = 'panels', movement, dialogues, dialogue
   const pending = new Map(), timers = new Map(), preference = {matches:false};
   let id = 0, now = 1;
   const window = {...element(),PanelAnalysis:service,PanelDetector:{detect},matchMedia:()=>preference,
-    fetch:options.fetch,PanelOffline:options.store,
+    PanelTranslations:options.translator,
+    fetch:options.fetch,PanelOffline:{validatePanels,has:()=>false,...options.store},
     getComputedStyle:()=>({backgroundColor:'#090909'}),
     setTimeout(fn){ timers.set(++id,fn); return id; },
     clearTimeout(key){ timers.delete(key); },
@@ -44,8 +47,8 @@ async function openReader(detect, mode = 'panels', movement, dialogues, dialogue
     getItem(key){return this[key];},setItem(key,value){this[key] = value;}
   };
   const chaptersByBook = new Map(), history = {}, copies = new Map();
-  const location = {hash:arc ? '#read/book/1' : '#read/book'};
-  const localBooks = [{id:'book',page:1,pages:2}];
+  const localBooks = [options.book ?? {id:'book',page:1,pages:2}];
+  const location = {hash:'#read/'+localBooks[0].id+(arc ? '/1' : '')};
   if (arc) {
     history.state = {panelArc:arc.key};
     history.replaceState = (state,title,hash) => { location.hash = hash; };
@@ -62,14 +65,25 @@ async function openReader(detect, mode = 'panels', movement, dialogues, dialogue
     $('#readerChapters').querySelector = $;
   }
   runInNewContext(reader,{
-    AbortController,AbortSignal,
+    mountReaderSettings(dialog,props) {
+      $('#readingMode').onchange = props.onModeChange;
+      $('#readingMotion').onchange = props.onMotionChange;
+      $('#smartDialogues').onchange = props.onDialoguesChange;
+      $('#dialogueMotion').onchange = props.onDialogueMotionChange;
+    },
+    AbortController,AbortSignal,URL,setTimeout:window.setTimeout,clearTimeout:window.clearTimeout,
     icon:id => ({id}),
-    $,window,localStorage,location,history,navigator:{connection:{saveData:true}},
+    $,window,localStorage,location,history,navigator:{onLine:!options.offline,connection:{saveData:true}},
     document:{body:element(),querySelector:()=>null,createElement:()=>({
       ...element(),remove(){this.removed=true;},
-      getContext:()=>({fillRect(){},scale(){},translate(){},rect(){},clip(){},drawImage(){},getImageData:(x,y,width,height)=>({width,height})})
+      getContext:()=>({fillRect(){},scale(){},translate(){},rect(){},clip(){},drawImage(){},getImageData:(x,y,width,height)=>({width,height,data:options.preview})})
     })},
-    Image:class {constructor(){Object.assign(this,element(),{naturalWidth:1000,naturalHeight:1500});}},
+    Image:class {
+      constructor(){Object.assign(this,element(),{naturalWidth:1000,naturalHeight:1500});}
+      async decode(){}
+      after(copy){this.translation=copy;}
+      remove(){this.removed=true;}
+    },
     localBooks,chaptersByBook,
     bestCopy:id=>copies.get(id),shelfRecord:issue=>({...issue}),
     rememberIssue(issue){ arc.books.find(book => book.id === issue.id).read = issue.read; },
@@ -82,6 +96,31 @@ async function openReader(detect, mode = 'panels', movement, dialogues, dialogue
 
 const pair = () => [{x:0,y:0,w:.5,h:.5},{x:.5,y:0,w:.5,h:.5}];
 
+test('only weak local guesses on a single-panel opening with a large title lose auto zoom',async () => {
+  const preview = new Uint8Array(320*480*4);
+  const guesses = [{x:.1,y:.35,w:.11,h:.04},{x:.7,y:.8,w:.1,h:.03}];
+  async function next(dialogues = guesses,page = 1,panels = [{x:0,y:0,w:1,h:1}]) {
+    const service = {detect:async () => ({panels,dialogues})};
+    const {$} = await openReader(pair,'panels','instant',undefined,undefined,service,null,{
+      preview,book:{id:'unlisted',pages:3,page}
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    return $('#nextPage')['aria-label'];
+  }
+  assert.equal(await next(),'Следующий кадр');
+  for (let x=40;x<=250;x+=30) {
+    for (let y=45;y<105;y++) preview.fill(255,4*(320*y+x),4*(320*y+x+9));
+  }
+  assert.equal(await next(),'Вперёд на страницу');
+  preview.fill(255,4*(320*45+40),4*(320*45+259));
+  assert.equal(await next(),'Вперёд на страницу');
+  assert.equal(await next(guesses,2),'Следующий кадр');
+  assert.equal(await next(guesses,1,pair()),'Первый кадр');
+  for (const extra of [{supplemental:true},{bubble:guesses[0]},{w:.25}]) {
+    assert.equal(await next([{...guesses[0],...extra},guesses[1]]),'Следующий кадр');
+  }
+});
+
 test('arc count updates only after the last page loads',async () => {
   const arc = {key:'local:story',books:[{id:'one'},{id:'two',read:true}]};
   const {$} = await openReader(pair,'page','instant',undefined,undefined,undefined,arc);
@@ -90,6 +129,30 @@ test('arc count updates only after the last page loads',async () => {
   assert.equal($('small').textContent,'Стр. 2 из 2 · Арка 1 из 2');
   $('#pageImage').onload();
   assert.equal($('small').textContent,'Стр. 2 из 2 · Арка 2 из 2');
+});
+
+test('a single issue keeps arc navigation and progress without a volume contents button',async () => {
+  const id = 'the-invisibles-v3-012';
+  const arc = {key:'local:the-invisibles',books:[
+    {id:'one',localIssue:true},{id:'local-'+id+'-1',localIssue:true,title:'Тест №12'}
+  ],ranges:[{id:'book',page:1,last:1},{id,page:1,last:2}]};
+  const {$,localBooks} = await openReader(pair,'page','instant',undefined,undefined,undefined,arc);
+  localBooks[1].title = 'Тест №12';
+  $('#nextPage').onclick();
+  $('#pageImage').onload();
+  assert.equal($('#pageImage').src,'library/'+id+'/1.jpg');
+  assert.equal($('#readerChapters').hidden,true);
+  assert.equal($('#readerTitle').hidden,false);
+  assert.equal($('#readerTitle').textContent,'Тест №12 · Арка 1 из 2');
+  $('#nextPage').onclick();
+  $('#pageImage').onload();
+  assert.equal($('#readerTitle').textContent,'Тест №12 · Арка 2 из 2');
+  assert.equal(localBooks[1].read,true);
+  $('#prevPage').onclick();
+  $('#pageImage').onload();
+  $('#prevPage').onclick();
+  $('#pageImage').onload();
+  assert.equal($('#readerChapters').hidden,false);
 });
 
 const issueCover = {id:'one',title:'Тест #1',cover:'https://example.invalid/issue.jpg'};
@@ -159,6 +222,203 @@ test('a local chapter fits the first original without a duplicate thumbnail in w
   $('#pageImage').onload();
   assert.equal($('#pageImage').src,'library/book/2.jpg');
   assert.equal($('#paper').classList.contains('wide'),true);
+});
+
+const pax = {id:'pax-americana-directors-cut',pages:50,page:1};
+
+const arkhamBook = {id:'arkham-asylum-uk-1990',local:true,pages:127,page:15};
+
+test('редакционная разметка привязана к изданию и проверенной физической странице',() => {
+  const {editorialLayout,arkham} = runInNewContext(
+    ['reviewed-layout','arkham-data','editorial'].map(scriptSource).join('\n')+
+    '\n;({editorialLayout,arkham})'
+  );
+  const hash = arkham.pages[14][0];
+  assert.equal(editorialLayout({...arkhamBook,id:'other'},15,hash),undefined);
+  assert.equal(editorialLayout({...arkhamBook,pages:126},15,hash),undefined);
+  for (const n of [0,1.5,128]) assert.equal(editorialLayout(arkhamBook,n),undefined);
+  assert.equal(editorialLayout(arkhamBook,15,'a'.repeat(64)),undefined);
+  assert.equal(editorialLayout(arkhamBook,15,hash).panels.length,6);
+  const counts = {panels:0,text:0,bubbles:0,polygons:0};
+  for (let n=1;n<=127;n++) {
+    const layout = editorialLayout(arkhamBook,n);
+    assert.equal(layout.editorial,arkhamBook.id);
+    assert.equal(layout.cover,n===1);
+    const {panels,dialogues} = layout;
+    counts.panels += panels.length;
+    counts.polygons += panels.filter(p=>p.polygon).length;
+    counts.text += dialogues.length;
+    counts.bubbles += dialogues.filter(b=>b.bubble).length;
+    dialogues.forEach((b,i)=>assert.equal(b.readingIndex,i));
+    for (const {x,y,w,h} of [...panels,...dialogues,...dialogues.flatMap(b=>b.bubble || [])]) {
+      assert.ok(x>=0 && y>=0 && w>0 && h>0 && x+w<=1.000001 && y+h<=1.000001,'page '+n);
+    }
+  }
+  assert.deepEqual(counts,{panels:584,text:820,bubbles:453,polygons:11});
+});
+
+test('редакционный маршрут сохраняет порядок и подписи за границами кадров',() => {
+  const {editorialLayout,readingSteps} = runInNewContext(
+    ['reviewed-layout','arkham-data','editorial','zoom'].map(scriptSource).join('\n')+
+    '\n;({editorialLayout,readingSteps})'
+  );
+  for (let n=1;n<=127;n++) {
+    const layout = editorialLayout(arkhamBook,n);
+    for (const box of layout.dialogues) box.letterHeight=.0001;
+    for (const [width,height] of [[360,760],[1280,720]]) {
+      const steps = readingSteps({...layout,width,height,pageWidth:1000,pageHeight:1550});
+      const views = steps.filter(s=>s.text);
+      const order = Array.from(views,s=>s.text.readingIndex);
+      assert.deepEqual(order,[...new Set(order)].sort((a,b)=>a-b),'page '+n);
+      if (n===15) assert.deepEqual(order,[0,1,2,3,4,5]);
+      if (n===125) assert.deepEqual(order,[0,1,2]);
+      const frames = steps.filter(s=>!s.text && !s.overview && !s.end);
+      assert.equal(frames.length,layout.panels.length);
+      for (const b of layout.dialogues) {
+        assert.ok(steps.some(s=>!s.overview && s.x<=b.x+1e-8 && s.y<=b.y+1e-8 &&
+          s.x+s.w>=b.x+b.w-1e-8 && s.y+s.h>=b.y+b.h-1e-8),'page '+n+' caption '+b.readingIndex);
+      }
+    }
+  }
+});
+
+test('редакционная страница обходится без Jev, OCR и платной очереди, даже после отключения сети',async () => {
+  const service = deferredAnalysis(), calls = [];
+  let ready = false;
+  const translator = {
+    watch(id){if (id) calls.push('watch');},
+    async check(){return ready ? 'ready' : 'pending';},
+    async queue(){calls.push('queue');},
+    async image(){return {blob:new Blob(['translated'])};}
+  };
+  const {$,window} = await openReader(null,'panels','instant','true',undefined,service,null,{
+    book:{...arkhamBook},translator,store:{translated:()=>false},fetch:url=>calls.push(url)
+  });
+  await flush();
+  assert.equal($('#refinePage').hidden,true);
+  $('#translatePage').onclick();
+  await flush();
+  assert.equal($('#translatePage').dataset.state,'');
+  window.PanelDownloads = {offline:true};
+  window['panel:reader-translation']();
+  await flush();
+  window.PanelDownloads.offline = false;
+  ready = true;
+  window['panel:reader-translation']();
+  await flush();
+  assert.equal($('#translatePage').dataset.state,'ready');
+  $('#translatePage').onclick();
+  assert.equal($('#pageImage').translation.hidden,false);
+  assert.equal(service.jobs.length,0);
+  assert.deepEqual(calls,[]);
+  const cached = await openReader(null,'panels','instant','true',undefined,service,null,{
+    book:{...arkhamBook},offline:true,translator:{watch(){},path:()=>'/cached.jpg'},
+    store:{translated:()=>true,translationDialogues:()=>[]}
+  });
+  await flush();
+  assert.equal(cached.$('#pageImage').translation.src,'/cached.jpg');
+});
+
+test('Pax Americana opens its printed cover once, with or without an arc or saved position',async () => {
+  const arc = {key:'story',books:[{...issueCover,localIssue:true}],
+    ranges:[{id:pax.id,page:1,last:50}]};
+  for (const route of [null,arc]) {
+    const book = {...pax,opened:route ? 0 : 1};
+    const service = deferredAnalysis();
+    const unexpected = () => assert.fail('Cover must bypass dialogue sources');
+    const {$,window} = await openReader(null,'panels','instant','true',undefined,service,route,{
+      book,offline:!route,store:{has:()=>false,pageDialogues:unexpected,translationDialogues:unexpected},
+      fetch:unexpected
+    });
+    window.online();
+    window.resize();
+    assert.equal($('#pageImage').src,'library/'+book.id+'/1.jpg');
+    assert.equal($('#translatePage').disabled,false);
+    assert.equal($('#prevSheet').disabled,true);
+    assert.ok(book.opened);
+    const {pinch,scale} = manualGestures($);
+    pinch(100,200);
+    assert.equal(scale(),2);
+    pinch(200,100);
+    assert.equal(service.jobs.length,0);
+    $('#nextPage').onclick();
+    assert.equal($('#reader').dataset.page,2);
+  }
+});
+
+test('Pax Americana fits a resumed or revisited cover and restores width on page two',async () => {
+  const {$} = await openReader(pair,'width','instant','false',undefined,null,null,{
+    book:{...pax,opened:1}
+  });
+  const wide = () => $('#paper').classList.contains('wide');
+  assert.equal(wide(),false);
+  $('#nextPage').onclick();
+  $('#pageImage').onload();
+  assert.equal(wide(),true);
+  $('#prevPage').onclick();
+  $('#pageImage').onload();
+  assert.equal(wide(),false);
+});
+
+test('Pax Americana keeps all reviewed text in reading order within the 50 physical pages',() => {
+  const {paxAmericanaLayout,panelAt,readingSteps} = runInNewContext(
+    ['reviewed-layout','pax-americana-data','pax-americana','zoom'].map(scriptSource).join('\n')+
+    '\n;({paxAmericanaLayout,panelAt,readingSteps})'
+  );
+  for (let page=1;page<=50;page++) {
+    const layout = paxAmericanaLayout(pax,page);
+    const {panels,dialogues} = layout;
+    assert.equal(layout.cover,page===1);
+    assert.equal(!panels.length,page===1 || page===38);
+    for (const {x,y,w,h} of [...panels,...dialogues,...dialogues.flatMap(b=>b.bubble || [])]) {
+      assert.ok(x>=0 && y>=0 && w>0 && h>0 && x+w<=1.000001 && y+h<=1.000001,'page '+page);
+    }
+    let owner = 0;
+    for (const {x,y,w,h} of dialogues) {
+      const index = panelAt(panels,x+w/2,y+h/2,y+h);
+      assert.ok(index>=owner,'page '+page);
+      owner = index;
+    }
+    if (page>=38 || page===34) assert.equal(dialogues.length,0);
+    if (page===29 || page===30) assert.equal(panels.length,23);
+    if (page===50) assert.equal(panels.length,2);
+  }
+  const layout = paxAmericanaLayout(pax,5);
+  for (const [width,height] of [[390,844],[844,390]]) {
+    const steps = readingSteps({...layout,width,height,pageWidth:1000,pageHeight:1536});
+    const frames = Array.from(steps.filter(s => !s.overview && !s.text && !s.end),s => s.index);
+    assert.deepEqual(frames,[0,1,2,3,4,5,6,7]);
+    const stops = Array.from(steps.filter(s => s.text),s => s.index);
+    assert.ok(stops.includes(0));
+    assert.ok(!stops.includes(6));
+    if (width>height) assert.deepEqual(stops,[0,1,2,3,4,5,7]);
+  }
+});
+
+test('Pax Americana page 5 keeps the title between portraits and ignores stale detections',async () => {
+  const service = deferredAnalysis();
+  const book = {...pax,page:5};
+  const {$,window} = await openReader(null,'panels','instant','false',undefined,service,null,{
+    book,store:{has:()=>false,pageDialogues:()=>[{x:.4,y:.8,w:.1,h:.02}]}
+  });
+  window.online();
+  window.resize();
+  for (let n=1;n<=8;n++) {
+    $('#nextPage').onclick();
+    assert.equal($('#frameStatus').textContent,'Кадр '+n+' из 8');
+  }
+  assert.equal(service.jobs.length,0);
+  assert.equal($('#translatePage').disabled,false);
+  assert.equal(book.page,5);
+});
+
+test('other editions and local first story pages still use their own frames',async () => {
+  for (const book of [{...pax,pages:49},{...pax,id:'book'}]) {
+    const arc = book.id === 'book' ? {key:'story',books:[{...issueCover,localIssue:true}]} : null;
+    const {$} = await openReader(pair,'panels','instant','false',undefined,null,arc,{book});
+    $('#nextPage').onclick();
+    assert.equal($('#frameStatus').textContent,'Кадр 1 из 2');
+  }
 });
 
 for (const crossBook of [false,true]) {
@@ -388,6 +648,159 @@ test('a single whole page never adds a duplicate overview',async () => {
   assert.equal($('#reader').dataset.page,2);
   $('#pageImage').onload();
   assert.equal($('#nextPage').disabled,true);
+});
+
+test('New X-Men skips cover and title zoom but analyzes the first story page',async () => {
+  const book = {id:'new-x-men-epic-1',pages:365,page:1};
+  const service = deferredAnalysis();
+  const boxes = [{x:.7,y:.65,w:.12,h:.03}];
+  let requests = 0;
+  const {$,window} = await openReader(null,'panels','instant','true',undefined,service,null,{
+    book,store:{has:()=>false,pageDialogues:()=>book.page === 2 ? boxes : undefined},
+    fetch:async () => { requests++; return Response.json({dialogues:boxes}); }
+  });
+  for (let page=1;page<=5;page++) {
+    window.online();
+    window.resize();
+    assert.equal(requests,0);
+    assert.equal(service.jobs.length,0);
+    assert.equal($('#translatePage').disabled,false);
+    $('#nextPage').onclick();
+    assert.equal($('#reader').dataset.page,page+1);
+    $('#pageImage').onload();
+  }
+  assert.equal(book.page,6);
+  assert.equal(service.jobs.length,1);
+});
+
+test('New X-Men whole pages are specific to the reviewed edition',() => {
+  const layout = runInNewContext(scriptSource('new-x-men')+'\n;newXMenLayout');
+  const book = {id:'new-x-men-epic-1',pages:365};
+  assert.equal(layout({...book,pages:364},1),undefined);
+  assert.equal(layout({...book,id:'other'},1),undefined);
+  for (const page of [26,140,232,314,347,355,365]) assert.equal(layout(book,page).dialogues.length,0);
+  for (const page of [6,27,160,183,204,348,356]) assert.equal(layout(book,page),undefined);
+});
+
+test('New X-Men page 7 finishes the three left balloons before the separate reply',() => {
+  const {newXMenLayout,readingSteps} = runInNewContext(
+    ['reviewed-layout','new-x-men','zoom'].map(scriptSource).join('\n')+'\n;({newXMenLayout,readingSteps})'
+  );
+  const book = {id:'new-x-men-epic-1',pages:365};
+  assert.equal(newXMenLayout({...book,pages:364},7),undefined);
+  assert.equal(newXMenLayout({...book,id:'other'},7),undefined);
+  assert.equal(newXMenLayout(book,8),undefined);
+  for (const [width,height] of [[390,844],[844,390]]) {
+    const layout = newXMenLayout(book,7);
+    assert.equal(layout.panels.length,9);
+    assert.equal(layout.dialogues.length,20);
+    for (const box of layout.dialogues) box.letterHeight = .005;
+    layout.dialogues.reverse();
+    const steps = readingSteps({...layout,width,height,pageWidth:3975,pageHeight:3056});
+    const frames = Array.from(steps.filter(s => !s.overview && !s.text && !s.end),s => s.index);
+    assert.deepEqual(frames,[0,1,2,3,4,5,6,7,8]);
+    const text = steps.filter(s => s.text);
+    const parts = Array.from(text).flatMap(s => Array.from(s.text.members ?? [s.text],
+      box => [s.index,box.readingIndex]));
+    assert.deepEqual(parts.map(([panel]) => panel),[0,0,2,2,2,2,3,3,4,4,5,5,5,6,6,6,8,8,8,8]);
+    assert.deepEqual(parts.map(([,index]) => index),Array.from({length:20},(_,i) => i));
+    const third = text.filter(s => s.index === 2);
+    assert.equal(third.at(-1).text.readingIndex,5);
+    assert.ok(third.at(-1).text.x > .4);
+    assert.ok(third.slice(0,-1).every(s => s.text.x+s.text.w < .4));
+  }
+});
+
+test('Weapon X cover and credits skip guided stops even with saved geometry',async () => {
+  for (const page of [1,2,3,4]) {
+    const book = {id:'wolverine-weapon-x-gallery',pages:198,page};
+    const boxes = [{x:.7,y:.65,w:.12,h:.03}];
+    const service = deferredAnalysis();
+    let requests = 0;
+    const {$,window} = await openReader(null,'panels','instant','true',undefined,service,null,{
+      book,
+      store:{has:()=>false,pageDialogues:()=>page === 3 ? boxes : undefined},
+      fetch:async () => { requests++; return Response.json({dialogues:boxes}); }
+    });
+    window.online();
+    window.resize();
+    assert.equal(requests,0);
+    assert.equal(service.jobs.length,0);
+    assert.ok(book.opened);
+    assert.equal($('#translatePage').disabled,false);
+    $('#nextPage').onclick();
+    assert.equal($('#reader').dataset.page,page+1);
+    $('#pageImage').onload();
+    assert.equal(service.jobs.length,0);
+    assert.equal(book.page,page+1);
+  }
+});
+
+test('Weapon X keeps the reviewed framing and dialogue within each physical page',() => {
+  const {weaponXLayout,panelAt} = runInNewContext(
+    ['reviewed-layout','weapon-x-data','weapon-x','zoom'].map(scriptSource).join('\n')+'\n;({weaponXLayout,panelAt})'
+  );
+  const book = {id:'wolverine-weapon-x-gallery',pages:198};
+  assert.equal(weaponXLayout({...book,pages:197},1),undefined);
+  assert.equal(weaponXLayout({...book,id:'other'},1),undefined);
+  for (let page=1;page<=198;page++) {
+    const {panels,dialogues} = weaponXLayout(book,page);
+    for (const {x,y,w,h} of [...panels,...dialogues,...dialogues.flatMap(b=>b.bubble || [])]) {
+      assert.ok(x>=0 && y>=0 && w>0 && h>0 && x+w<=1.000001 && y+h<=1.000001,'page '+page);
+    }
+    for (const {x,y,w,h} of dialogues) {
+      assert.ok(panelAt(panels,x+w/2,y+h/2,y+h)>=0,'page '+page);
+    }
+  }
+  assert.equal(weaponXLayout(book,83).panels.length,6);
+  assert.equal(weaponXLayout(book,101).dialogues.length,0);
+  assert.equal(weaponXLayout(book,102).panels.length,9);
+  assert.equal(weaponXLayout(book,102).dialogues.length,0);
+  assert.equal(weaponXLayout(book,119).panels.length,5);
+  assert.equal(weaponXLayout(book,132).panels.length,0);
+});
+
+test('Weapon X page 5 keeps the falling sheets with the man and follows the lightning down',async () => {
+  for (const [width,height] of [[390,844],[844,390]]) {
+    const book = {id:'wolverine-weapon-x-gallery',pages:198,page:5};
+    const {$,window} = await openReader(null,'panels','instant','false',undefined,null,null,{book});
+    const image = $('#pageImage');
+    Object.assign($('#paper'),{clientWidth:width,clientHeight:height});
+    window.resize();
+    const fit = Math.min(width/image.naturalWidth,height/image.naturalHeight);
+    const iw = image.naturalWidth*fit, ih = image.naturalHeight*fit;
+    const points = [[.4,.1],[.4,.23],[.2,.46],[.5,.44],[.8,.22],[.55,.64],[.55,.77],[.55,.89]];
+    for (const [i,[x,y]] of points.entries()) {
+      $('#nextPage').onclick();
+      assert.equal($('#frameStatus').textContent,'Кадр '+(i+1)+' из 8');
+      const [top,right,bottom,left] = image.style.clipPath.slice(6).split(' ').map(parseFloat);
+      const l = .5+(left-width/2)/iw, r = .5+(width/2-right)/iw;
+      const t = .5+(top-height/2)/ih, b = .5+(height/2-bottom)/ih;
+      assert.ok(l>.08 && t>.03 && r<.96 && b<.97);
+      assert.ok(l<x && x<r && t<y && y<b);
+      if (i===2) {
+        assert.ok(l<.095 && r>.325 && r<.332 && t<.307 && b>.96);
+        const scale = parseFloat(image.style.transform.slice(6));
+        assert.ok((b-t)*ih*scale<=height && (r-l)*iw*scale<=width);
+      }
+      if (i===4) assert.ok(l>.71 && b<.57);
+      if (i===5) assert.ok(t>.56 && r>.94);
+    }
+  }
+});
+
+test('Weapon X uses the reviewed line on page 84 only when smart zoom is enabled',async () => {
+  for (const enabled of [true,false]) {
+    const book = {id:'wolverine-weapon-x-gallery',pages:198,page:84};
+    const service = deferredAnalysis();
+    const {$} = await openReader(null,'panels','instant',String(enabled),undefined,service,null,{
+      book,store:{has:()=>false,pageDialogues:()=>[]}
+    });
+    $('#nextPage').onclick();
+    assert.equal($('#reader').dataset.page,enabled ? 84 : 85);
+    if (enabled) assert.equal($('#frameStatus').textContent,'1/1 · Речь 1/1');
+    assert.equal(service.jobs.length,0);
+  }
 });
 
 test('an unsplit portrait page visits small captions from top to bottom',async () => {
@@ -891,6 +1304,179 @@ test('standalone dialogue lookup neither blocks the local steps nor follows a pa
   assert.equal(status(),'1/2 · Речь 2/2');
 });
 
+async function delayedSpeech(unchanged = false) {
+  const boxes = [{x:.1,y:.04,w:.1,h:.05},{x:.24,y:.04,w:.1,h:.05}];
+  const panels = () => [{x:0,y:0,w:1,h:.25},{x:0,y:.25,w:1,h:.75}];
+  let respond;
+  const options = {
+    store:{has:()=>false,validateDialogues:boxes=>boxes},
+    fetch:() => new Promise(resolve => { respond = resolve; })
+  };
+  const {$,window,advance,pending} = await openReader(panels,'panels','instant','true','true',null,null,options);
+  // The local detector merges these words. For an unchanged target, start
+  // with the same two independent detections as the delayed model result.
+  window.DialogueDetector = {detect:() => unchanged ? boxes.map(box => ({...box,detected:true})) : boxes};
+  window.resize();
+  const pose = () => ({...$('#pageImage').style});
+  const status = () => $('#frameStatus').textContent;
+  async function deliver() {
+    respond(Response.json({dialogues:boxes}));
+    await flush();
+    assert.equal(status(),'1/2 · Речь 1/2');
+  }
+  $('#nextPage').onclick();
+  $('#nextPage').onclick();
+  assert.equal(status(),unchanged ? '1/2 · Речь 1/2' : '1/2 · Речь 1/1');
+  return {advance,pending,pose,deliver};
+}
+
+for (const elapsed of [80,240]) {
+  test('late speech geometry moves from the painted view after '+elapsed+' ms',async () => {
+    const {advance,pending,pose,deliver} = await delayedSpeech();
+    advance(elapsed);
+    const before = pose();
+    assert.equal(pending.size,elapsed < 240 ? 1 : 0);
+    await deliver();
+    assert.deepEqual(pose(),before);
+    assert.equal(pending.size,1);
+    advance(0);
+    assert.deepEqual(pose(),before);
+    advance(80);
+    const intermediate = pose();
+    assert.notEqual(intermediate.transform,before.transform);
+    advance(160);
+    assert.equal(pending.size,0);
+    assert.notEqual(pose().transform,intermediate.transform);
+    const reference = await delayedSpeech(true);
+    reference.advance(240);
+    assert.deepEqual(pose(),reference.pose());
+  });
+}
+
+test('a late close-up keeps the rendered crop height between its endpoints',async () => {
+  const {advance,pose,deliver} = await delayedSpeech();
+  function renderedHeight() {
+    const {clipPath,transform} = pose();
+    const [top,,bottom] = clipPath.match(/[\d.]+/g).map(Number);
+    const scale = Number(transform.match(/scale\(([^)]+)\)/)[1]);
+    return (640-top-bottom)*scale;
+  }
+  advance(240);
+  const start = renderedHeight();
+  await deliver();
+  const heights = [start];
+  for (let i=0;i<8;i++) {
+    advance(30);
+    heights.push(renderedHeight());
+  }
+  const end = heights.at(-1);
+  assert.ok(end < start);
+  for (let i=1;i<heights.length;i++) {
+    assert.ok(heights[i] <= heights[i-1],JSON.stringify(heights));
+  }
+  assert.ok(Math.abs(heights[4]-(start+end)/2)<1e-6);
+});
+
+test('a late identical speech target keeps the original animation deadline',async () => {
+  const {advance,pending,pose,deliver} = await delayedSpeech(true);
+  advance(80);
+  const before = pose();
+  await deliver();
+  assert.deepEqual(pose(),before);
+  assert.equal(pending.size,1);
+  advance(160);
+  assert.equal(pending.size,0);
+  assert.notEqual(pose().transform,before.transform);
+  assert.equal(Number(pose().transform.match(/scale\(([^)]+)\)/)[1]),5.82);
+});
+
+test('leaving a speech crop across a panel edge retains its clip on the first frame',async () => {
+  const {$,window,advance,pending} = await openReader(() => [
+    {x:0,y:0,w:1,h:.25},{x:0,y:.25,w:1,h:.75}
+  ],'panels','instant','true','true');
+  window.DialogueDetector = {detect:() => [
+    {x:.1,y:.21,w:.1,h:.07},{x:.34,y:.04,w:.1,h:.05}
+  ]};
+  window.resize();
+  const pose = () => ({...$('#pageImage').style});
+  const bottom = () => Number(pose().clipPath.match(/[\d.]+/g)[2]);
+  $('#nextPage').onclick();
+  $('#nextPage').onclick();
+  advance(240);
+  const first = pose();
+  assert.equal(bottom(),440);
+  $('#nextPage').onclick();
+  advance(240);
+  const second = pose();
+  assert.equal(bottom(),425.6);
+  $('#prevPage').onclick();
+  advance(0);
+  assert.deepEqual(pose(),second);
+  advance(120);
+  assert.ok(bottom()>425.6 && bottom()<440);
+  advance(120);
+  assert.deepEqual(pose(),first);
+  assert.equal(pending.size,0);
+});
+
+test('live and saved dialogue geometry skip the red ISBN label without losing a real reply',async () => {
+  const preview = new Uint8ClampedArray(1000*1500*4);
+  for (let y=1200;y<1330;y++) for (let x=380;x<620;x++) {
+    preview.set([239,36,32,255],4*(1000*y+x));
+  }
+  let x = 400;
+  for (let i=0;i<30;i++) {
+    const width = [2,6,2,4,2][i%5];
+    for (let y=1225;y<1305;y++) preview.fill(0,4*(1000*y+x),4*(1000*y+x+width));
+    x += width+[4,2,2,6][i%4];
+  }
+  const isbn = {x:.4,y:1210/1500,w:.19,h:12/1500};
+  const reply = {x:.65,y:.8,w:.1,h:.02};
+  for (const options of [
+    {fetch:async () => Response.json({dialogues:[isbn]}),store:{validateDialogues:boxes=>boxes}},
+    {offline:true,store:{pageDialogues:()=>[isbn]}},
+    {offline:true,store:{translationDialogues:()=>[isbn,reply]}}
+  ]) {
+    const service = {detect:async () => ({panels:wholePage(),dialogues:[]})};
+    const {$,window} = await openReader(null,'panels','instant','true','false',service,null,
+      {...options,preview,deferLoad:true});
+    window.DialogueDetector = require('../src/dialogues.js');
+    $('#pageImage').onload();
+    await flush();
+    window.resize();
+    if (options.store.translationDialogues) {
+      $('#nextPage').onclick();
+      assert.equal($('#frameStatus').textContent,'1/1 · Речь 1/1');
+    } else assert.equal($('#nextPage')['aria-label'],'Вперёд на страницу');
+  }
+});
+
+test('late model boxes share one lettering raster and resize reuses even uncertain measurements',async () => {
+  const service = deferredAnalysis();
+  let respond;
+  const options = {
+    store:{has:()=>false,validateDialogues:boxes=>boxes},
+    fetch:() => new Promise(resolve => { respond = resolve; })
+  };
+  const {window} = await openReader(null,'panels','instant','true','false',service,null,options);
+  const samples = [];
+  window.DialogueDetector = {letterHeight(pixels,box) {
+    samples.push(pixels);
+    return box.x < .2 ? .009 : undefined;
+  }};
+  const local = {x:.1,y:.1,w:.1,h:.05,letterHeight:.01};
+  service.jobs[0].resolve({panels:pair(),dialogues:[local]});
+  await flush();
+  assert.equal(samples.length,0);
+  respond(Response.json({dialogues:[{x:.05,y:.15,w:.2,h:.08},{x:.3,y:.1,w:.12,h:.05}]}));
+  await flush();
+  assert.equal(samples.length,2);
+  assert.equal(samples[0],samples[1]);
+  assert.equal(samples[0].height,1500);
+  window.resize();
+  assert.equal(samples.length,2);
+});
+
 test('async detection shows page immediately, queues only one step and ignores obsolete jobs',async () => {
   const service = deferredAnalysis();
   const {$} = await openReader(null,'panels','instant','false',undefined,service);
@@ -1014,4 +1600,93 @@ test('worker polygons disambiguate tilted overlaps and give crossing speech to t
   $('#nextPage').onclick();
   tap(.9,.78);
   assert.equal(status(),'Кадр 2 из 3');
+});
+const physicalBook = () => ({id:'sample',local:true,pages:3,page:1});
+const layoutReply = panels => ({ok:true,json:async () => ({panels})});
+const wholePage = () => [{x:0,y:0,w:1,h:1}];
+
+test('layout requests use only the displayed physical page and skip reviewed pages and covers', async () => {
+  const calls = [];
+  const fetch = async (path,options) => { calls.push({path,options}); return layoutReply(pair()); };
+  for (const settings of [
+    {mode:'page'}, {mode:'width'}, {offline:true}, {book:{...physicalBook(),local:false}},
+    {arc:{key:'story',books:[{...issueCover}]},book:{...physicalBook(),id:'book'}},
+    {book:{id:'pax-americana-directors-cut',local:true,pages:50,page:5}}
+  ]) {
+    await openReader(pair,settings.mode,'instant','false',undefined,undefined,settings.arc,
+      {book:physicalBook(),fetch,...settings});
+  }
+  assert.equal(calls.length,0);
+  const {$} = await openReader(wholePage,'panels','instant','false',undefined,undefined,null,
+    {book:physicalBook(),fetch});
+  await flush();
+  assert.equal(calls.length,1);
+  const [{path,options}] = calls;
+  assert.equal(path,'/api/jev/panels');
+  assert.equal(options.method,'POST');
+  assert.equal(options.headers['X-Panel'],'1');
+  assert.deepEqual(JSON.parse(options.body),{id:'sample',page:1});
+  assert.equal($('#nextPage')['aria-label'],'Первый кадр');
+});
+
+test('late layout never moves an active frame and is reused on the next visit', async () => {
+  const calls = [];
+  const fetch = (path,options) => new Promise(resolve => calls.push({options,resolve}));
+  const {$} = await openReader(pair,'panels','instant','false',undefined,undefined,null,
+    {book:physicalBook(),fetch});
+  $('#nextPage').onclick();
+  const transform = $('#pageImage').style.transform;
+  calls[0].resolve(layoutReply(wholePage()));
+  await flush();
+  assert.equal($('#frameStatus').textContent,'Кадр 1 из 2');
+  assert.equal($('#pageImage').style.transform,transform);
+  $('#nextSheet').onclick();
+  $('#pageImage').onload();
+  $('#prevSheet').onclick();
+  assert.equal(calls[1].options.signal.aborted,true);
+  $('#pageImage').onload();
+  calls[1].resolve(layoutReply(pair()));
+  await flush();
+  assert.equal(calls.length,2);
+  assert.equal($('#nextPage')['aria-label'],'Вперёд на страницу');
+});
+
+test('a fast server response survives local worker completion and failed requests retain local frames',async () => {
+  for (const [response,expected] of [
+    [layoutReply(wholePage()),'Вперёд на страницу'],
+    [layoutReply([{x:0,y:0,w:2,h:1}]),'Первый кадр'],
+    [{ok:false,status:429},'Первый кадр']
+  ]) {
+    const service = deferredAnalysis();
+    const {$} = await openReader(pair,'panels','instant','false',undefined,service,null,
+      {book:physicalBook(),fetch:async () => response});
+    await flush();
+    service.jobs[0].resolve({panels:pair()});
+    await flush();
+    assert.equal($('#nextPage')['aria-label'],expected);
+  }
+});
+
+test('downloaded geometry is used immediately offline without server or local segmentation',async () => {
+  let calls = 0;
+  const {$} = await openReader(()=>{calls++; return wholePage();},'panels','instant','false',undefined,undefined,null,{
+    book:physicalBook(),offline:true,fetch:()=>calls++,
+    store:{pagePanels:()=>pair(),panelTarget:()=>({token:'saved'})}
+  });
+  await flush();
+  assert.equal(calls,0);
+  assert.equal($('#nextPage')['aria-label'],'Первый кадр');
+});
+
+test('stored frames can be read before the dialogue worker returns',async () => {
+  const service = deferredAnalysis();
+  const {$} = await openReader(null,'panels','instant','true',undefined,service,null,{
+    book:physicalBook(),offline:true,
+    store:{pagePanels:()=>pair(),panelTarget:()=>({token:'saved'})}
+  });
+  $('#nextPage').onclick();
+  assert.equal($('#frameStatus').textContent,'Кадр 1 из 2');
+  service.jobs[0].resolve({panels:wholePage(),dialogues:[]});
+  await flush();
+  assert.equal($('#frameStatus').textContent,'Кадр 1 из 2');
 });

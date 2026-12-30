@@ -1,6 +1,96 @@
 // Group lettering, not outlines: tails often connect several balloons.
 (function(root) {
   'use strict';
+  // Measure ink bands inside a text box in fractions of the page height.
+  // Counting changes in either direction also works for light text on black.
+  function letterHeight({width:W,height:H,data},{x,y,w,h}) {
+    const left=Math.max(0,Math.floor(x*W)),right=Math.min(W,Math.ceil((x+w)*W));
+    const top=Math.max(0,Math.floor(y*H)),bottom=Math.min(H,Math.ceil((y+h)*H));
+    const heights=[];
+    let rows=0;
+    for(let row=top;row<bottom;row++){
+      let previous=0,changes=0;
+      for(let col=left;col<right;col++){
+        const i=4*(row*W+col);
+        const tone=data[i]+2*data[i+1]+data[i+2];
+        // Skip intermediate greys so JPEG noise cannot create extra strokes.
+        const side=tone<480 ? -1 : tone>640 ? 1 : 0;
+        if(!side) continue;
+        if(previous && previous!==side) changes++;
+        previous=side;
+      }
+      // A caption border alone can produce four transitions.
+      if(changes>=5) rows++;
+      else {
+        if(rows>=3) heights.push(rows);
+        rows=0;
+      }
+    }
+    if(rows>=3) heights.push(rows);
+    if(!heights.length) return;
+    heights.sort((a,b)=>a-b);
+    const middle=Math.floor(heights.length/2);
+    return (heights[middle]+heights[Math.floor((heights.length-1)/2)])/(2*H);
+  }
+
+  // OCR can box the bars themselves or just the lettering along either edge.
+  // Look for alternating strokes that stay aligned across five scanlines.
+  function barcodeLabel({width:W,height:H,data},{x,y,w,h}) {
+    const bw=w*W,bh=h*H,cx=(x+w/2)*W,cy=(y+h/2)*H;
+    const lineDepth=bw>bh*2.5 ? Math.min(bh*2,32) : 0;
+    const depth=Math.max(10,Math.round(Math.max(bw*.2,bh*.32,lineDepth)));
+    const left=Math.max(0,Math.floor(cx-bw/2-3*depth));
+    const right=Math.min(W,Math.ceil(cx+bw/2+3*depth));
+    if(bars(cy)) return true;
+    if(bh>=depth*1.6) return false;
+    // A padded text box may already touch the bars. For a tight box,
+    // allow a gap smaller than the height of the text.
+    const edge=(bh+depth)/2;
+    const offset=edge+Math.min(depth*.4,bh*.75);
+    return bars(cy+edge) || bars(cy-edge) || bars(cy+offset) || bars(cy-offset);
+
+    function bars(center) {
+      const top=Math.round(center-depth/2);
+      if(top<0 || top+depth>=H) return false;
+      let low=Infinity,high=-Infinity,direction=0;
+      let first=0,last=0,count=0,min=Infinity,max=0;
+      for(let col=left;col<right;col++){
+        let dark=Infinity,light=-Infinity;
+        for(let j=0;j<=4;j++){
+          const i=4*((top+Math.round(j*depth/4))*W+col);
+          const tone=data[i]+2*data[i+1]+data[i+2];
+          dark=Math.min(dark,tone);
+          light=Math.max(light,tone);
+        }
+        // All five samples must change by at least 18 luminance levels.
+        // Relative contrast also works on dark, saturated paper.
+        low=Math.min(low,light);
+        high=Math.max(high,dark);
+        if(direction!==1 && dark-low>=72) direction=1;
+        else if(direction!==-1 && high-light>=72) direction=-1;
+        else continue;
+        low=light;
+        high=dark;
+        const gap=col-last;
+        if(!count || gap>depth){
+          first=col;
+          count=1;
+          min=Infinity;
+          max=0;
+        }else{
+          count++;
+          min=Math.min(min,gap);
+          max=Math.max(max,gap);
+        }
+        last=col;
+        // Require dense, unequal bar/space widths crossing the box centre.
+        if(count>=10 && max>=min*1.6 && last-first<=depth*6 &&
+           first<cx && last>cx && last-first>bw*.35) return true;
+      }
+      return false;
+    }
+  }
+
   function detect({width:W,height:H,data}) {
     const n=W*H, em=Math.max(4,Math.max(W,H)/130);
     if (!n || data.length<n*4) return [];
@@ -9,7 +99,8 @@
     scan(false);
     scan(true);
     for (const box of boxes) if (supplemental(box)) box.supplemental=true;
-    return boxes.sort((a,b)=>a.y-b.y || a.x-b.x);
+    const pixels={width:W,height:H,data};
+    return boxes.filter(box=>!barcodeLabel(pixels,box)).sort((a,b)=>a.y-b.y || a.x-b.x);
 
     // Keep only strong evidence when supplementing a model result. Snow,
     // jewellery and highlights often pass the general-purpose lettering scan.
@@ -108,16 +199,34 @@
       }
       // Fused words must have separated strokes across several scan lines.
       function lettered(row) {
-        let striped=0;
+        let striped=0,minInk=Infinity,maxInk=0,minRuns=Infinity,maxRuns=0;
         for(let y=row.t;y<=row.b;y++){
-          let runs=0;
+          let runs=0,pixels=0;
           for(let x=row.l;x<=row.r;x++){
             const i=y*W+x;
-            if(ink[i]===2 && ink[i-1]!==2) runs++;
+            if(ink[i]!==2) continue;
+            pixels++;
+            if(ink[i-1]!==2) runs++;
           }
+          minInk=Math.min(minInk,pixels);
+          maxInk=Math.max(maxInk,pixels);
+          minRuns=Math.min(minRuns,runs);
+          maxRuns=Math.max(maxRuns,runs);
           if(runs>=3) striped++;
         }
-        return striped>=Math.max(2,(row.b-row.t+1)*.3);
+        // Uniform parallel hatching keeps the same stroke count and weight
+        // even when the lines slope sideways across successive scan lines.
+        return striped>=Math.max(2,(row.b-row.t+1)*.3) && (maxRuns>minRuns || maxInk>minInk+1);
+      }
+      function clearEdge(a,y,step) {
+        const width=a.r-a.l+1;
+        for(let i=0;i<em*.45;i++,y+=step){
+          if(y<0 || y>=H) return true;
+          let pixels=0;
+          for(let x=a.l;x<=a.r;x++) if(ink[y*W+x]===2) pixels++;
+          if(pixels<=width*.1) return true;
+        }
+        return false;
       }
       const blocks=[];
       for(const row of rows.sort((a,b)=>a.t-b.t)){
@@ -132,6 +241,11 @@
       }
       for(const a of blocks){
         const w=a.r-a.l+1,h=a.b-a.t+1;
+        // Unframed lettering has space above and below the line. In dense
+        // artwork the strokes usually continue into the adjacent shading.
+        if(!a.lines) continue;
+        if(a.lines===1 && (!clearEdge(a,a.t-1,-1) || !clearEdge(a,a.b+1,1))) continue;
+        if(inverse && a.lines===2 && !clearEdge(a,a.t-1,-1) && !clearEdge(a,a.b+1,1)) continue;
         // A single row of metallic highlights can resemble white lettering.
         // Look for bright cores in several glyphs, not just one reflection.
         if(inverse && a.lines<2 && a.bright*2<a.count) continue;
@@ -219,7 +333,7 @@
             }
             if(clear<end*.5) return;
           }
-        } else if(bands.length<2 && !(bands.length===1 && h<em*3.5 && lettered(bands[0]))) return;
+        } else if(!bands.some(lettered) || (bands.length===1 && h>=em*3.5)) return;
         const pad=framed ? em*.4 : 0;
         const x=Math.max(0,l-pad),y=Math.max(0,t-pad);
         for(let i=boxes.length-1;i>=0;i--) if(inside(boxes[i])) boxes.splice(i,1);
@@ -227,6 +341,6 @@
       });
     }
   }
-  if(typeof module!=='undefined' && module.exports) module.exports={detect};
-  else root.DialogueDetector={detect};
+  if(typeof module!=='undefined' && module.exports) module.exports={detect,letterHeight,barcodeLabel};
+  else root.DialogueDetector={detect,letterHeight,barcodeLabel};
 })(globalThis);

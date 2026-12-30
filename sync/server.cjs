@@ -54,7 +54,7 @@ function validChanges(changes,limits) {
   });
 }
 
-function server(path,catalogPath = process.env.CATALOG,translationOptions) {
+function server(path,catalogPath = process.env.CATALOG,translationOptions,jevOptions) {
   let translation;
   try {
     translation = translations(catalogPath,()=>readCatalog(catalogPath),translationOptions);
@@ -65,6 +65,13 @@ function server(path,catalogPath = process.env.CATALOG,translationOptions) {
     translation = translations(null,null);
   }
   const db = new DatabaseSync(path);
+  let jev, analysis;
+  try {
+    jev = require('./jev.cjs')(db,catalogPath,()=>readCatalog(catalogPath),jevOptions);
+    if (jev?.detailed) analysis = require('./analysis.cjs')(db,catalogPath,()=>readCatalog(catalogPath),jev,translation);
+  } catch {
+    console.error('Panel layout service unavailable');
+  }
   db.exec('CREATE TABLE IF NOT EXISTS marks(id TEXT, field TEXT, value INTEGER, rev INTEGER, PRIMARY KEY(id,field))');
   const get = db.prepare('SELECT value,rev FROM marks WHERE id=? AND field=?');
   const put = db.prepare('INSERT OR REPLACE INTO marks VALUES(?,?,?,?)');
@@ -109,11 +116,19 @@ function server(path,catalogPath = process.env.CATALOG,translationOptions) {
   }
   return createServer(async (req,res) => {
     const fail = code => res.writeHead(code).end();
+    const report = req.method==='GET' && /^\/api\/analysis\/([a-f0-9-]{36})$/.exec(req.url);
+    if (report) {
+      if (!sameOrigin(req)) return fail(403);
+      if (!analysis) return fail(503);
+      try { return analysis.status(res,report[1]); } catch { return fail(503); }
+    }
     if (req.method === 'GET' && /^\/api\/translation[/?]/.test(req.url)) {
       if (!sameOrigin(req)) return fail(403);
       return translation.handle(req,res);
     }
-    if (!['/api/progress','/api/translation','/api/translation/dialogues'].includes(req.url) ||
+    const layout = req.url === '/api/jev/panels';
+    const detailed = req.url === '/api/analysis';
+    if ((!layout && !detailed && !['/api/progress','/api/translation','/api/translation/dialogues'].includes(req.url)) ||
         req.method !== 'POST') return fail(404);
     if (req.headers['x-panel'] !== '1' || req.headers['content-type'] !== 'application/json' ||
         !sameOrigin(req)) return fail(403);
@@ -123,11 +138,19 @@ function server(path,catalogPath = process.env.CATALOG,translationOptions) {
       let size = 0;
       for await (const chunk of req) {
         size += chunk.length;
-        if (size > 1048576) return fail(413);
+        if (size > (layout ? 1024 : detailed ? 131072 : 1048576)) return fail(413);
         chunks.push(chunk);
       }
       body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     } catch { return fail(400); }
+    if (detailed) {
+      if (!analysis) return fail(503);
+      try { return analysis.submit(res,body); } catch { return fail(503); }
+    }
+    if (layout) {
+      if (!jev) return res.writeHead(503,{'Retry-After':'3600'}).end();
+      return jev(res,body,req.headers);
+    }
     if (req.url !== '/api/progress') return translation.handle(req,res,body);
     const changes = body?.changes;
     let limits;
@@ -137,9 +160,10 @@ function server(path,catalogPath = process.env.CATALOG,translationOptions) {
     if (!validChanges(changes,limits)) return fail(400);
     try {
       const data = JSON.stringify(merge(changes,limits));
+      if (analysis) res.setHeader('X-Panel-Analysis','1');
       res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'}).end(data);
     } catch (e) { console.error(e.message); fail(500); }
-  }).on('close',()=>{translation.close();db.close();});
+  }).on('close',()=>{analysis?.close();translation.close();db.close();});
 }
 module.exports = server;
 if (require.main === module) server(process.env.DB || '/data/progress.sqlite').listen(8787,process.env.HOST || '127.0.0.1');

@@ -188,7 +188,8 @@ self.addEventListener('fetch',event => {
     return;
   }
   const chapter = /^library\/([a-z0-9][a-z0-9-]{0,80}\/[1-9]\d*)\.jpg$/.exec(path);
-  const thumbnail = /^library\/([a-z0-9][a-z0-9-]{0,80})\/cover\.jpg$/.exec(path);
+  const thumbnail = /^library\/([a-z0-9][a-z0-9-]{0,80})\/cover\.jpg$/.exec(path) ||
+    /^library\/(the-invisibles-king-mob)\/2\.jpg\?cover$/.exec(path);
   const extend = task => event.waitUntil(task);
   if (chapter) event.respondWith(numberedPage(request,chapter[1]));
   else if (thumbnail) event.respondWith(smallFile(request,thumbnail[1]));

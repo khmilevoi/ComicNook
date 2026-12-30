@@ -291,15 +291,22 @@ test('worker installs only shell assets, refreshes the index and keeps API/third
     };
   }
   let online = true, count = 5;
+  const {coverURL} = create({supported:false});
+  const story = 'the-invisibles-king-mob';
+  const art = coverURL(story);
+  assert.equal(art,'library/the-invisibles-king-mob/2.jpg?cover');
+  assert.equal(coverURL('volume'),'library/volume/cover.jpg');
   const network = async request => {
     const url = key(request);
     calls.push(url);
     if (!online) throw Error('offline');
     if (url.endsWith('index.json')) return Response.json([
       {id:'volume',title:'Том',pages:count},
+      {id:story,title:'История',pages:6},
       ...Array.from({length:65},(_,i) => ({id:'vol-'+i,title:'Book',pages:1}))
     ]);
     if (url.endsWith('vol-64/cover.jpg')) return new Response(new Blob([new Uint8Array(1024**2+1)],{type:'image/jpeg'}));
+    if (url === base+art) return new Response(new Blob(['title'],{type:'image/jpeg'}));
     if (url.endsWith('.jpg')) return new Response(page);
     return new Response('Panel',{headers:{'Content-Type':'text/html'}});
   };
@@ -334,6 +341,10 @@ test('worker installs only shell assets, refreshes the index and keeps API/third
   await request('library/volume/cover.jpg');
   assert.equal(thumbs.size,64);
   assert.equal(thumbs.has(base+'library/vol-0/cover.jpg'),false);
+  assert.equal(request('library/volume/2.jpg?cover'),undefined);
+  assert.equal(await (await request(art)).text(),'title');
+  assert.equal(await (await request('library/'+story+'/2.jpg')).text(),'jpeg');
+  assert.equal(thumbs.has(base+'library/'+story+'/2.jpg'),false);
   count = 10;
   await request('library/index.json');
   online = false;
@@ -348,6 +359,7 @@ test('worker installs only shell assets, refreshes the index and keeps API/third
     return open;
   }};
   const callsBefore = calls.length;
+  assert.equal(await (await request(art)).text(),'title');
   assert.equal(await (await request('library/volume/3.jpg')).text(),'jpeg');
   assert.equal(calls.length,callsBefore);
   assert.equal(await (await request('index.html','GET','navigate')).text(),'Panel');
@@ -759,4 +771,147 @@ test('the worker reads a shared blob without a fetch, and falls back on missing 
   assert.equal(network.length,0);
   assert.equal(await read('other/13'),'network');
   assert.equal(network.length,1);
+});
+
+const frames = [{x:0,y:0,w:1,h:1,polygon:[[0,0],[1,0],[1,1],[0,1]]}];
+const resultFor = (api,sha256='a'.repeat(64)) => ({panels:structuredClone(frames),version:api.panelVersion,sha256});
+
+test('partial downloads persist sanitized Jev frames, skip translations and invalidate old versions',async () => {
+  const db = memory();
+  const api = create({...db,decode:decoded});
+  const stop = api.subscribe(({items:[item]}) => {
+    if (item?.done===2) api.cancel(item.id);
+  });
+  await api.download(book);
+  stop();
+  await api.storeTranslation('volume',1,new Response(page));
+  assert.deepEqual(api.missingPanels().map(t => t.page),[1,2]);
+  assert.equal(api.panelTarget('volume',3),undefined);
+  const target = api.panelTarget('volume',1);
+  const response = resultFor(api);
+  response.panels[0].extra = 'ignore';
+  assert.equal(await api.storePagePanels(target,response),true);
+  response.panels[0].polygon[0][0] = 0.9;
+  assert.deepEqual(api.pagePanels('volume',1),frames);
+  const again = create(db);
+  await again.ready;
+  assert.deepEqual(again.pagePanels('volume',1),frames);
+  again.pagePanels('volume',1)[0].polygon[0][0] = 0.4;
+  assert.deepEqual(again.pagePanels('volume',1),frames);
+  assert.equal(again.snapshot().items[0].panels,1);
+  assert.deepEqual(again.missingPanels().map(t => t.page),[2]);
+  assert.equal(again.snapshot().used,3*page.size);
+  const tx = await db.start();
+  await tx(data => { data.panelPages.get('volume/1').version = 'old'; });
+  await again.refresh();
+  assert.equal(again.snapshot().items[0].panels,0);
+  assert.equal(again.pagePanels('volume',1),undefined);
+  assert.deepEqual(again.missingPanels().map(t => t.page),[1,2]);
+});
+
+test('a late layout cannot restore a deleted page or replace the same key after a fresh download',async () => {
+  const db = memory();
+  const old = create(db);
+  const owner = create(db);
+  await owner.download(issue);
+  await old.refresh();
+  const stale = old.panelTarget('volume',2);
+  const result = resultFor(old);
+  await owner.remove(issue.id);
+  assert.equal(await old.storePagePanels(stale,result),false);
+  assert.equal(old.pagePanels('volume',2),undefined);
+  await owner.download(issue);
+  assert.notEqual(owner.panelTarget('volume',2).token,stale.token);
+  assert.equal(await old.storePagePanels(stale,result),false);
+  const fresh = owner.panelTarget('volume',2);
+  assert.equal(await owner.storePagePanels(fresh,result),true);
+  const other = {...result,panels:[{x:0,y:0,w:.5,h:.5}]};
+  assert.equal(await old.storePagePanels(fresh,other),false);
+  assert.deepEqual(old.pagePanels('volume',2),frames);
+  assert.equal(await old.storePagePanels(stale,other,true),false);
+  await old.storePageDialogues('volume',2,frames,stale.token);
+  assert.equal(old.pageDialogues('volume',2),undefined);
+  assert.equal(await old.storePagePanels(fresh,other,true),true);
+  assert.equal(await old.storePagePanels(fresh,result),false);
+  assert.deepEqual(old.pagePanels('volume',2),other.panels);
+});
+
+test('shared originals keep a single layout until the last alias and automatic owner disappear',async () => {
+  const db = memory();
+  const api = create({...db,peers});
+  await api.download({...issue,smart:true,issueId:'123'});
+  await api.download(alternate);
+  assert.equal(api.missingPanels().length,2);
+  for (const n of [2,3]) {
+    const target = api.panelTarget('other',n+10);
+    assert.deepEqual(target,api.panelTarget('volume',n));
+    assert.equal(target.bookId,'volume');
+    await api.storePagePanels(target,resultFor(api));
+  }
+  assert.deepEqual(api.snapshot().items.map(i => i.panels),[2,2]);
+  await api.remove(issue.id,'123');
+  assert.deepEqual(api.pagePanels('other',13),frames);
+  assert.deepEqual(api.missingPanels(),[]);
+  await api.remove(alternate.id);
+  const read = await db.start();
+  assert.equal((await read()).panelPages.size,0);
+  assert.equal(api.pagePanels('volume',3),undefined);
+  await api.download({...alternate,reuse:false});
+  assert.equal(api.pagePanels('other',13),undefined);
+  assert.equal(api.panelTarget('other',13).bookId,'other');
+});
+
+test('legacy downloads accept current layouts without storing or reading JPEG copies',async () => {
+  const db = memory();
+  const write = await db.start();
+  await write(data => {
+    data.items.push(issue);
+    data.sizes.set('volume/2',page.size);
+  });
+  const api = create(db);
+  await api.ready;
+  const [target] = api.missingPanels();
+  assert.equal(target.sha256,undefined);
+  const response = resultFor(api);
+  for (const invalid of [
+    {...response,version:'old'},
+    {...response,sha256:''},
+    {...response,panels:[]},
+    {...response,panels:[{x:0,y:0,w:NaN,h:1}]},
+    {...response,panels:[{...frames[0],polygon:[[0,0],[1,1],[2,0]]}]},
+  ]) assert.equal(await api.storePagePanels(target,invalid),false);
+  assert.equal(await api.storePagePanels(target,response),true);
+  assert.deepEqual(api.pagePanels('volume',2),frames);
+  await api.remove(issue.id);
+  await api.download(issue);
+  assert.equal(await api.storePagePanels(target,response),false);
+});
+
+test('foreground and worker downloads pin Jev to the JPEG digest before WebP compression',async t => {
+  const original = global.fetch;
+  t.after(() => {
+    global.fetch = original;
+    delete global.createImageBitmap;
+    delete global.OffscreenCanvas;
+  });
+  global.fetch = async () => new Response(page);
+  global.createImageBitmap = async () => ({width:100,height:150,close(){}});
+  global.OffscreenCanvas = class {
+    getContext() { return {drawImage(){}}; }
+    async convertToBlob() { return new Blob(['a'],{type:'image/webp'}); }
+  };
+  const expected = require('node:crypto').createHash('sha256').update('jpeg').digest('hex');
+  const db = memory();
+  const api = create({start:db.start});
+  await api.download({...book,last:1});
+  await api.beginBackground(issue,undefined,task1);
+  assert.equal(await api.storeBackground(task1,2,new Response(page)),true);
+  for (const n of [1,2]) {
+    const target = api.panelTarget('volume',n);
+    assert.equal(db.pages.get('volume/'+n).type,'image/webp');
+    assert.equal(target.sha256,expected);
+    assert.equal(await api.storePagePanels(target,resultFor(api)),false);
+    assert.equal(await api.storePagePanels(target,resultFor(api,expected)),true);
+  }
+  assert.deepEqual(api.missingPanels(),[]);
 });

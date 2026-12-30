@@ -69,7 +69,7 @@ def validate_books(rows):
 
 # The remote program receives only validated IDs, relative filenames and checksums.
 # No server-side script or list of local paths is persisted.
-GUARDS = r"""
+HOST_CHECKS = r"""
 import hashlib, json, os, re, shutil, socket, stat, subprocess, sys, tarfile, tempfile
 from pathlib import Path
 
@@ -83,13 +83,19 @@ library = public / 'library'
 require(socket.gethostname() == 'panelhost' and Path.home() == root.parents[1]
         and Path('/proc/device-tree/model').read_bytes().startswith(b'Raspberry Pi 5 '),
         'Unexpected SSH host')
-require(public.resolve(strict=True) == public and root.stat().st_uid == os.getuid()
-        and (public / 'index.html').is_file(), 'Wrong Panel path')
+require(public.resolve(strict=True) == public and root.stat().st_uid == os.getuid(), 'Wrong Panel path')
+"""
+
+LEGACY_WEB = r"""
+require((public / 'index.html').is_file(), 'Missing Panel HTML')
 container = json.loads(subprocess.check_output(['docker','inspect','panel-comics-web-1']))[0]
 require(container['State']['Running'] and container['NetworkSettings']['Ports'] ==
         {'80/tcp': [{'HostIp':'192.168.50.10','HostPort':'8731'}]}, 'Unexpected Panel port')
 require(any(m['Source'] == str(public) and not m['RW'] and m['Destination'] == '/usr/share/nginx/html'
             for m in container['Mounts']), 'Unexpected web root')
+"""
+
+LIBRARY_CHECKS = r"""
 os.umask(0o022)
 require(not library.is_symlink() and (not library.exists() or
         (library.is_dir() and stat.S_IMODE(library.stat().st_mode) == 0o755)),
@@ -98,7 +104,8 @@ require(root.stat().st_dev == (library if library.exists() else public).stat().s
         'Atomic moves need a single filesystem')
 """
 
-CHECKS = GUARDS + r"""
+GUARDS = HOST_CHECKS + LEGACY_WEB + LIBRARY_CHECKS
+FILE_CHECKS = r"""
 
 def verify(folder, files):
     require(not folder.is_symlink() and folder.is_dir() and
@@ -131,7 +138,7 @@ def pending(books):
 
 """
 
-REMOTE = CHECKS + r"""
+UPLOAD = r"""
 if sys.argv[1] == 'check':
     print(json.dumps(pending(json.load(sys.stdin))))
     sys.exit(0)
@@ -164,6 +171,8 @@ with tempfile.TemporaryDirectory(prefix='.incoming-', dir=root) as tmp:
 """
 
 
+CHECKS = GUARDS + FILE_CHECKS
+REMOTE = CHECKS + UPLOAD
 SITE = GUARDS + r"""
 html, catalog = public/'index.html', library/'index.json'
 require(not html.is_symlink() and not catalog.is_symlink(), 'Unexpected link')
@@ -208,8 +217,8 @@ with tempfile.TemporaryDirectory(prefix='.site-', dir=root) as tmp:
 """
 
 
-def command(mode):
-    script = SITE if mode == "site" else REMOTE
+def command(mode, upload_script=REMOTE):
+    script = SITE if mode == "site" else upload_script
     return SSH + ["python3 -B -c " + shlex.quote(script) + " " + mode]
 
 
@@ -230,8 +239,8 @@ def write_entry(archive, name, size, stream):
     archive.addfile(entry, stream)
 
 
-def upload(books):
-    result = subprocess.run(command("check"), input=json.dumps(books).encode(),
+def upload(books, script=REMOTE):
+    result = subprocess.run(command("check", script), input=json.dumps(books).encode(),
                             stdout=subprocess.PIPE, check=True)
     missing = json.loads(result.stdout)
     print(f"Already verified: {len(books)-len(missing)}. To upload: {len(missing)}.", flush=True)
@@ -242,7 +251,7 @@ def upload(books):
     total = sum(size for files in subset.values() for size, _ in files.values())
     sent = 0
     last = time.monotonic()
-    with subprocess.Popen(command("upload"), stdin=subprocess.PIPE) as ssh:
+    with subprocess.Popen(command("upload", script), stdin=subprocess.PIPE) as ssh:
         with tarfile.open(fileobj=ssh.stdin, mode="w|", format=tarfile.USTAR_FORMAT,
                           bufsize=1024*1024) as archive:
             write_entry(archive, "manifest.json", len(metadata), io.BytesIO(metadata))

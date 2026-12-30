@@ -15,6 +15,63 @@ async function openReader(page, n = 1) {
   await expectPage(page, n);
 }
 
+test('Возобновление перевода в читалке требует подтверждения', async ({ page }) => {
+  const posts = [];
+  let paused = true;
+  const manifest = () => ({ ready: [], pending: [1], failed: [], paused });
+  await page.route('**/api/translation/orbit', route => route.fulfill({ json: manifest() }));
+  await page.route('**/api/translation', route => {
+    const body = route.request().postDataJSON();
+    posts.push(body);
+    if (body.paused === false) {
+      paused = false;
+      return route.fulfill({ json: manifest() });
+    }
+    return route.fulfill({ status: 202, json: { status: 'queued' } });
+  });
+  await openReader(page);
+  const button = page.locator('#translatePage');
+  await expect(button).toHaveAccessibleName('Возобновить перевод');
+  const prompt = page.waitForEvent('dialog');
+  const click = button.click();
+  await (await prompt).dismiss();
+  await click;
+  await expect(button).toHaveAccessibleName('Возобновить перевод');
+  expect(posts).toEqual([]);
+  page.once('dialog', dialog => dialog.accept());
+  await button.click();
+  await expect.poll(() => posts.slice(0, 2)).toEqual([
+    { id: 'orbit', paused: false }, { id: 'orbit', page: 1 },
+  ]);
+  await expect(button).toHaveAccessibleName('Перевод готовится');
+});
+
+test('Готовая во время паузы страница открывается без возобновления книги', async ({ page }) => {
+  let ready = false;
+  const actions = [];
+  await page.route('**/api/translation/orbit', route => route.fulfill({
+    json: { ready: ready ? [1] : [], pending: ready ? [] : [1], failed: [], paused: true },
+  }));
+  await page.route('**/api/translation/orbit/1.jpg', route => route.continue({
+    url: new URL('/library/orbit/1.jpg', route.request().url()).href,
+  }));
+  await page.route('**/api/translation', route => {
+    actions.push(route.request().postDataJSON());
+    return route.abort();
+  });
+  page.on('dialog', dialog => {
+    actions.push(dialog.message());
+    return dialog.dismiss();
+  });
+  await openReader(page);
+  const button = page.locator('#translatePage');
+  await expect(button).toHaveAccessibleName('Возобновить перевод');
+  ready = true;
+  await button.click();
+  await expect(page.locator('.translatedPage')).toBeVisible();
+  expect(actions).toEqual([]);
+});
+
 test('a separate issue cover fits the reader and precedes its numbered pages', async ({ page }) => {
   const body = new Resvg(`<svg xmlns="http://www.w3.org/2000/svg" width="300" height="450">
     <rect width="300" height="450" fill="#227799"/>
@@ -92,14 +149,31 @@ test('a separate issue cover fits the reader and precedes its numbered pages', a
   // The counter changes before the image loads. The URL changes after saving the page.
   await expect(page).toHaveURL('/#read/new-avengers-vol-1/29');
   await page.getByRole('button', { name: 'В библиотеку' }).click();
+  await page.getByRole('button', { name: 'Арки', exact: true }).click();
   await page.getByRole('button', { name: 'Думсдей', exact: true }).click();
   await page.getByRole('button', { name: 'Все подряд', exact: true }).click();
   await page.getByRole('button', { name: 'Сетка', exact: true }).click();
   const issues = page.locator('#shelf article');
   const current = issues.filter({ has: page.getByText('New Avengers #2', { exact: true }) });
-  await expect(current.locator('.issueProgress')).toBeVisible();
-  await expect(current.locator('.issueProgress')).toHaveText('Читаю · 2/25');
   await expect(issues.locator('.issueProgress')).toHaveCount(1);
+  await expect(current.locator('.book')).toHaveAccessibleName(/Страница 2 из 25/);
+  const strip = current.locator('.issueProgress');
+  await expect(strip).toBeVisible();
+  await expect(strip).toHaveText('');
+  await expect(strip.locator('span')).toBeVisible();
+  const { bounds, track, fill } = await strip.evaluate(element => ({
+    bounds: element.closest('.cover').getBoundingClientRect().toJSON(),
+    track: element.getBoundingClientRect().toJSON(),
+    fill: element.firstElementChild.getBoundingClientRect().toJSON(),
+  }));
+  expect(track).toMatchObject({
+    left: bounds.left,
+    bottom: bounds.bottom,
+    width: bounds.width,
+    height: 4,
+  });
+  expect(fill).toMatchObject({ left: track.left, bottom: track.bottom, height: track.height });
+  expect(fill.width / track.width).toBeCloseTo(2 / 25, 3);
 });
 
 test('reader restores the last successful turn after closing and reloading the shelf', async ({ page }) => {

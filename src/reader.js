@@ -1,8 +1,13 @@
+import { mountReaderSettings } from './reader-settings.tsx';
 import { $, icon, make } from './dom.js';
+import { issueOnlyIds } from './book-arcs.js';
+import { validArc } from './arc-metadata.js';
+import { layoutQueue } from './jev.js';
 import { localBooks, localTab, notify, persist, progressSync, render, resetFilters, restoreLocal, selectLocal, setLocalBooks, setProgressSync, state } from './app.js';
 import { bestCopy, chaptersByBook, connectEditions, showContents } from './editions.js';
 import { rememberIssue, shelfRecord } from './shelf.js';
-import { combineDialogues, requestDialogues } from './bubbles.js';
+import { combineDialogues, requestDialogues, rememberDialogues, displayTitle } from './bubbles.js';
+import { refinePage, refinedTranslation } from './refinement.js';
 import { panelAt, readingSteps, correspondingStep } from './zoom.js';
 
 // Local comics live on the same origin. Only the current page and its neighbour are loaded.
@@ -18,6 +23,7 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
   let viaShelf = false;
   let arc;
   const pagePath = n => 'library/' + active.id + '/' + n + '.jpg';
+  let pageLayout;
   const position = n => $('#folio span').textContent = n + ' / ' + active.pages;
   const zoomed = () => (window.visualViewport?.scale || 1) > 1.05;
   const offline = () => navigator.onLine === false || window.PanelDownloads?.offline === true;
@@ -26,12 +32,14 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
   const translate = $('#translatePage');
   const translationStatus = $('#translationStatus');
   let translated, preferRussian = false, lookup, poll, notice, waiting = false, failed = false;
+  let translationPaused = false;
   let dialogueRequest, pageDialogues, translationBoxes;
   function cancelDialogues() {
     dialogueRequest?.abort();
     dialogueRequest = undefined;
   }
   function updateDialogues(boxes,standalone = false) {
+    if (pageLayout) return;
     const before = pageDialogues || translationBoxes;
     if (standalone) pageDialogues = boxes;
     else {
@@ -43,7 +51,7 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
     }
   }
   async function loadDialogues() {
-    if (!active || !guided() || !dialogues.checked || issueCover || dialogueRequest ||
+    if (!active || !guided() || !dialogues.checked || issueCover || pageLayout || dialogueRequest ||
         pageDialogues || translationBoxes?.some(box => box.bubble) || !window.fetch ||
         image?.hidden || paper.classList.contains('loading')) return;
     const controller = dialogueRequest = new AbortController();
@@ -72,7 +80,8 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
       refreshDetail();
     }
     const label = shown ? 'Показать оригинал' : waiting ? 'Перевод готовится' :
-      translated ? 'Показать перевод' : failed ? 'Повторить перевод' : 'Перевести на русский';
+      translated ? 'Показать перевод' : translationPaused ? 'Возобновить перевод' :
+      failed ? 'Повторить перевод' : 'Перевести на русский';
     translate.title = label;
     translate.setAttribute('aria-label',label);
     translate.setAttribute('aria-pressed',String(shown));
@@ -86,7 +95,7 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
     lookup?.abort();
     translated?.remove();
     translated = lookup = null;
-    waiting = failed = false;
+    waiting = failed = translationPaused = false;
     translationMessage('');
     translationState();
   }
@@ -110,12 +119,32 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
       if (offline() || navigator.serviceWorker?.controller) await window.PanelOffline?.ready;
       if (controller !== lookup) return;
       const cached = window.PanelOffline?.translated(id,page);
-      if (!cached && offline()) throw Error();
+      // Перевод относится к изданию, даже если исходный JPEG общий с другой книгой.
+      const editorial = pageLayout?.editorial===id;
+      if (!cached && !repair && offline()) throw Error();
       if (explicit) {
         waiting = true;
         translationState();
       }
-      if (explicit && !cached) {
+      // Пока книга на паузе, уже начатая страница может стать доступной.
+      // Перед подтверждением проверяем её и читаем готовый перевод без возобновления.
+      let state;
+      if (!cached && !repair && (!explicit || translationPaused || editorial)) {
+        state = await translator.check(id,page,controller.signal);
+        if (controller !== lookup) return;
+        translationPaused = !editorial && state === 'paused';
+      }
+      if (explicit && !cached && !editorial && state !== 'ready') {
+        if (translationPaused) {
+          if (!translator.confirmResume(active.title)) {
+            waiting = false;
+            translationState();
+            return;
+          }
+          await translator.setPaused(id,false);
+          if (controller !== lookup) return;
+          translationPaused = false;
+        }
         result = await translator.queue(id,page,controller.signal,failed);
         if (controller !== lookup) return;
         if (result === 'pending') {
@@ -126,21 +155,22 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
         }
         if (typeof result === 'string') {
           waiting = false;
+          translationPaused = result === 'paused';
           failed = result === 'failed';
           translationState();
-          translationMessage(result === 'busy' ? 'Очередь заполнена. Попробуй позже.' :
+          translationMessage(translationPaused ? 'Перевод остановлен. Нажми, чтобы возобновить.' :
+            result === 'busy' ? 'Очередь заполнена. Попробуй позже.' :
             result === 'disabled' ? 'Перевод на плате отключён.' : 'Не удалось перевести страницу.');
           return;
         }
-      } else if (!cached) {
-        const state = await translator.check(id,page,controller.signal);
-        if (controller !== lookup) return;
+      } else if (!cached && !repair) {
         if (state !== 'ready') {
-          failed = state === 'failed';
-          if (state === 'pending') {
+          failed = !editorial && state === 'failed';
+          if (!editorial && state === 'pending') {
             poll = setTimeout(() => loadTranslation(),5000);
           } else {
-            if (waiting) translationMessage('Не удалось перевести страницу. Нажми для повтора.');
+            if (waiting) translationMessage(translationPaused ? 'Перевод остановлен.' :
+              'Не удалось перевести страницу. Нажми для повтора.');
             waiting = false;
           }
           translationState();
@@ -149,7 +179,7 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
         result = await translator.image(id,page,controller.signal);
         if (controller !== lookup) return;
       }
-      const boxes = cached ? window.PanelOffline.translationDialogues(id,page) : result.dialogues;
+      const boxes = cached ? window.PanelOffline.translationDialogues(id,page) : result?.dialogues;
       const copy = new Image();
       copy.className = 'translatedPage';
       copy.draggable = false;
@@ -168,6 +198,7 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
       updateDialogues(boxes);
       translationMessage('');
       if (!cached && saved(page)) translator.refresh();
+      return true;
     } catch {
       if (controller !== lookup) return;
       const interrupted = waiting;
@@ -194,12 +225,41 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
     if (active?.id===detail.id && current===detail.page) loadTranslation(false,detail.repair);
   });
   const contentsButton = $('#readerChapters');
+  const settings = $('#readerSettings');
+  mountReaderSettings(settings,{
+    onClose:() => settings.close(),
+    onModeChange, onMotionChange, onDialoguesChange, onDialogueMotionChange
+  });
   const mode = $('#readingMode');
   const motion = $('#readingMotion');
   const dialogueMotion = $('#dialogueMotion');
   const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
   const frameStatus = $('#frameStatus');
   const frameCache = new Map();
+  const serverFrames = new Map();
+  let layoutRequest, requestedImage;
+  function cancelLayout() {
+    layoutRequest?.abort();
+    layoutRequest = undefined;
+  }
+  async function loadLayout(key) {
+    if (!active.local || requestedImage===image || serverFrames.has(key)) return;
+    requestedImage = image;
+    const controller = layoutRequest = new AbortController();
+    try {
+      const boxes = await layoutQueue.read(active.id,current,controller.signal);
+      if (controller.signal.aborted || !boxes) return;
+      remember(serverFrames,key,boxes);
+      // Only replace the route on the opening overview. A reader who has
+      // already zoomed or turned a frame gets the result on the next visit.
+      if (analysis || enteredBackwards || frame || !atOverview() || manual ||
+          pinch || drag || gesture || animation != null || pendingAction) return;
+      panels = boxes;
+      frames = pageSteps();
+      showFrame();
+    } catch { /* Offline, disabled or out of budget: keep local detection. */ }
+    finally { if (layoutRequest === controller) layoutRequest = undefined; }
+  }
   const dialogues = $('#smartDialogues');
   const dialogueCache = new Map();
   let analysis, pendingAction, enteredBackwards = false;
@@ -209,18 +269,148 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
   }
   let panels = [], frames = [], frame = 0;
   const guided = () => mode.value === 'panels';
+  const refine = $('#refinePage');
+  const refining = new Set();
+  let canRefine = false;
+  function refineControl() {
+    refine.hidden = !canRefine || !active?.local || !!issueCover || !!pageLayout?.editorial;
+    const busy = !!active && refining.has(pagePath(current));
+    refine.disabled = busy || translate.disabled || offline();
+    refine.setAttribute('aria-busy',String(busy));
+    refine.title = busy ? 'Уточняем разметку и перевод…' : 'Уточнить разметку и перевод';
+    refine.setAttribute('aria-label',refine.title);
+  }
+  window.addEventListener('online',refineControl);
+  window.addEventListener('offline',refineControl);
+  window.addEventListener('panel:downloads',refineControl);
+  refine.onclick = async () => {
+    if (refine.hidden || refine.disabled || !active || offline()) return;
+    if (!window.confirm('Заново проверить кадры, найти облачка и перевести эту страницу? Плата сохранит запрос и результаты анализа. Это может израсходовать лимиты Jev и DeepL.')) return;
+    const {id} = active, page = current, key = pagePath(page);
+    const store = window.PanelOffline;
+    const target = store.panelTarget(id,page);
+    const here = () => active?.id===id && current===page && !issueCover && !image?.hidden &&
+      !paper.classList.contains('loading') && store.panelTarget(id,page)?.token===target?.token;
+    const reader = {
+      mode:mode.value,step:frame,russian:!!translated && preferRussian,reviewed:!!pageLayout,
+      panels:panels.length ? panels : pageLayout?.panels || store.pagePanels(id,page) || null,
+      dialogues:pageLayout?.dialogues || pageDialogues || translationBoxes || dialogueCache.get(key) || null
+    };
+    refining.add(key);
+    refineControl();
+    translationMessage('Проверяем кадры, облачка и перевод…');
+    let message = 'Не удалось получить результат. Проверь связь с платой.';
+    try {
+      const result = await refinePage(id,page,target,reader);
+      if (result.status==='busy') message = 'Плата занята. Попробуй позже.';
+      else if (result.status==='reviewed') message = 'Страница уже вычитана. Повторный анализ не нужен.';
+      else if (result.status==='changed') message = 'Оригинал на плате изменился. Обнови страницу.';
+      else if (result.status==='unknown') message = 'Запрос принят. Результат пока недоступен.';
+      else if (result.status==='interrupted') message = 'Анализ прерван при перезапуске платы.';
+      else if (result.status==='failed') message = 'Запрос сохранён. Не удалось повторить анализ.';
+      else if (store.panelTarget(id,page)?.token===target?.token) {
+        const layout = result.version===store.panelVersion && store.validatePanels(result.panels);
+        const boxes = result.dialogues?.length===0 ? [] : store.validateDialogues(result.dialogues);
+        const revision = /^[a-f0-9]{64}$/.test(result.revision) && result.revision;
+        const updated = [];
+        if (layout) {
+          if (here()) cancelLayout();
+          remember(serverFrames,target ? key+'/'+target.token : key,layout);
+          updated.push('кадры');
+        }
+        if (boxes) {
+          if (here()) cancelDialogues();
+          rememberDialogues(id,page,boxes);
+          updated.push('облачка');
+        }
+        if (here() && (layout || boxes)) {
+          if (pageLayout) {
+            pageLayout = {...pageLayout,panels:layout || pageLayout.panels,dialogues:boxes || pageLayout.dialogues};
+          } else if (boxes) pageDialogues = boxes;
+          if (guided() && layout) {
+            panels = layout;
+            frames = pageSteps();
+            frame = 0;
+            showFrame();
+          } else if (guided() && boxes) reflow({preserveZoom:true});
+        }
+        let storageError = false;
+        if (target) {
+          try {
+            if (layout) await store.storePagePanels(target,result,true);
+            if (boxes) await store.storePageDialogues(id,page,boxes,target.token);
+          } catch { storageError = true; }
+        }
+        if (revision) {
+          try {
+            const blob = await refinedTranslation(store,id,page,revision,target);
+            if (!here() || await loadTranslation(false,blob)) updated.push('перевод');
+          } catch { translator.refresh(0,true); }
+        }
+        message = updated.length===3 ? 'Кадры, облачка и перевод обновлены.' :
+          updated.length ? 'Обновлено частично — '+updated.join(', ')+'.' :
+          'Запрос сохранён. Не удалось применить результат.';
+        if (storageError) message += ' Не удалось сохранить разметку на устройстве.';
+        if (result.error==='paused') message += ' Перевод на паузе.';
+        if (result.error==='disabled') message += ' Перевод отключён.';
+        if (result.error==='no_text') message += ' Текст не распознан.';
+      }
+    } catch { /* Leave existing results in place. Never resubmit automatically. */ }
+    finally {
+      refining.delete(key);
+      refineControl();
+      if (here()) translationMessage(message);
+    }
+  };
+  function pagePixels(size) {
+    const {naturalWidth:w,naturalHeight:h} = image;
+    const ratio = Math.min(1,size/Math.max(w,h));
+    const canvas = document.createElement('canvas');
+    const width = canvas.width = Math.max(1,Math.round(w*ratio));
+    const height = canvas.height = Math.max(1,Math.round(h*ratio));
+    const context = canvas.getContext('2d');
+    context.drawImage(image,0,0,width,height);
+    const pixels = context.getImageData(0,0,width,height);
+    canvas.width = 0;
+    return pixels;
+  }
+  // Model boxes may arrive after the worker released the bitmap. Keep only
+  // the measured fractions, including unsuccessful measurements, on resize.
+  const measurements = new WeakMap();
+  function measureDialogues(boxes,pixels) {
+    const detector = window.DialogueDetector;
+    if (!detector?.letterHeight || !boxes.length) return boxes;
+    let cache = measurements.get(image);
+    if (!cache) measurements.set(image,cache = new Map());
+    try {
+      const measured = [];
+      for (const box of boxes) {
+        const {x,y,w,h} = box;
+        const key = [x,y,w,h].join(',');
+        if ('letterHeight' in box) cache.set(key,{letterHeight:box.letterHeight});
+        if (!cache.has(key)) {
+          pixels ||= pagePixels(1500);
+          // Local detection already checked the pixels. Check model and
+          // translation boxes here too, including those saved offline.
+          const label = !pageLayout && box.detected && detector.barcodeLabel?.(pixels,box);
+          cache.set(key,label ? null : {letterHeight:detector.letterHeight(pixels,box)});
+        }
+        const measurement = cache.get(key);
+        if (measurement) measured.push({...box,...measurement});
+      }
+      return measured;
+    } catch {
+      // Letter size is optional if canvas readback is blocked.
+      return boxes;
+    }
+  }
   function detectFrames(cache, detector, size) {
     const key = pagePath(current);
     if (cache.has(key)) return cache.get(key);
     try {
-      const {naturalWidth:w,naturalHeight:h} = image;
-      const ratio = Math.min(1,size/Math.max(w,h));
-      const canvas = document.createElement('canvas');
-      const width = canvas.width = Math.max(1,Math.round(w*ratio));
-      const height = canvas.height = Math.max(1,Math.round(h*ratio));
-      const context = canvas.getContext('2d');
-      context.drawImage(image,0,0,width,height);
-      const result = detector.detect(context.getImageData(0,0,width,height));
+      const pixels = pagePixels(size);
+      const boxes = detector.detect(pixels);
+      const result = cache === dialogueCache ? measureDialogues(boxes,pixels) : boxes;
       remember(cache,key,result);
       return result;
     } catch {
@@ -228,15 +418,33 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
       return [];
     }
   }
+  const titleCache = new WeakMap();
+  function coverNoise(text) {
+    if (current!==1 || panels.length!==1 || !text.length ||
+        text.some(b => b.bubble || b.detected || b.supplemental || b.w>=.15 || b.h>=.07)) return false;
+    if (!titleCache.has(image)) {
+      try {
+        titleCache.set(image,displayTitle(pagePixels(480)));
+      } catch {
+        // A blocked canvas gives no evidence that this is a cover.
+        titleCache.set(image,false);
+      }
+    }
+    return titleCache.get(image);
+  }
   function pageSteps() {
     if (!panels.length) return [];
     let text = [];
-    if (dialogues.checked) {
+    if (dialogues.checked && pageLayout) {
+      text = measureDialogues(pageLayout.dialogues);
+    } else if (dialogues.checked) {
       const local = window.PanelAnalysis ? dialogueCache.get(pagePath(current)) :
         window.DialogueDetector && detectFrames(dialogueCache,window.DialogueDetector,1500);
-      text = combineDialogues(pageDialogues || translationBoxes,local || []);
+      const candidates = measureDialogues(combineDialogues(pageDialogues || translationBoxes,local || []));
+      if (!coverNoise(candidates)) text = candidates;
     }
-    return readingSteps({panels,dialogues:text,width:paper.clientWidth,height:paper.clientHeight,
+    return readingSteps({panels,dialogues:text,editorial:pageLayout?.editorial,
+      width:paper.clientWidth,height:paper.clientHeight,
       pageWidth:image.naturalWidth,pageHeight:image.naturalHeight});
   }
   function reflow({preserveZoom = false} = {}) {
@@ -250,6 +458,14 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
     frame = correspondingStep(frames,old);
     // Update the navigation steps without interrupting a pinch or a pan.
     if (preserveZoom && (manual || pinch)) return updateFrameControls();
+    if (preserveZoom && camera && old && frames[frame]) {
+      const next = frames[frame];
+      const sameRect = (a,b) => ['x','y','w','h'].every(key => a?.[key] === b?.[key]);
+      // Late detections may only renumber the current stop. Keep its
+      // animation clock, or ease towards a revised crop from the painted pose.
+      if (sameRect(old,next) && sameRect(old.bounds,next.bounds)) return updateFrameControls();
+      if (old.speech && next.index === old.index) return showFrame('direct');
+    }
     stopCamera();
     showFrame();
   }
@@ -391,9 +607,11 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
     const box = frames[frame].bounds || panels[index];
     const bounds = box && [height/2+(box.y-.5)*ih,width/2+(.5-box.x-box.w)*iw,
       height/2+(.5-box.y-box.h)*ih,width/2+(box.x-.5)*iw];
-    function paint(dx,dy,scale,halfW,halfH) {
+    function crop(dx,dy,halfW,halfH) {
       const insets = [height/2-dy-halfH,width/2+dx-halfW,height/2+dy-halfH,width/2-dx-halfW];
-      const clip = insets.map((v,i) => Math.max(0,v,bounds?.[i] || 0));
+      return insets.map((v,i) => Math.max(0,v,bounds?.[i] || 0));
+    }
+    function paint(dx,dy,scale,halfW,halfH,clip = crop(dx,dy,halfW,halfH)) {
       camera = {dx,dy,scale,halfW,halfH,clip};
       image.style.clipPath = 'inset('+clip.join('px ')+'px)';
       image.style.transform = 'scale('+scale+') translate('+dx+'px,'+dy+'px)';
@@ -416,6 +634,7 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
       return;
     } else camera = start;
     const duration = direct ? 240 : 160;
+    const targetClip = direct && crop(dx,dy,halfW,halfH);
     const began = performance.now();
     function tick(now) {
       const t = Math.max(0,Math.min(1,(now-began)/duration));
@@ -426,10 +645,15 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
         return;
       }
       const p = t*t*(3-2*t);
-      const mix = (a,b) => a+(b-a)*p;
+      const currentScale = start.scale+(scale-start.scale)*p;
+      // Translation and clipping are applied before scale. Interpolate
+      // their screen positions so the visible crop cannot overshoot.
+      const weight = direct ? p*scale/currentScale : p;
+      const mix = (a,b) => a+(b-a)*weight;
       if (cinematic) overlay.style.opacity = String(1-p);
-      else paint(mix(start.dx,dx),mix(start.dy,dy),mix(start.scale,scale),
-        mix(start.halfW,halfW),mix(start.halfH,halfH));
+      else paint(mix(start.dx,dx),mix(start.dy,dy),currentScale,
+        mix(start.halfW,halfW),mix(start.halfH,halfH),
+        direct ? start.clip.map((value,i) => mix(value,targetClip[i])) : undefined);
       animation = window.requestAnimationFrame(tick);
     }
     animation = window.requestAnimationFrame(tick);
@@ -446,8 +670,9 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
       guided() ? 'Смахни для перехода на один шаг, нажми по центру для меню' :
       'Смахни для смены страницы, нажми для показа или скрытия меню');
     const loading = paper.classList.contains('loading');
+    refineControl();
     const showStatus = guided() && !image?.hidden;
-    if (showStatus && (loading || analysis)) {
+    if (showStatus && (loading || (analysis && !frames.length))) {
       const label = loading ? 'Загрузка страницы' : 'Распознавание кадров';
       frameStatus.setAttribute('aria-label',label);
       frameStatus.title = label;
@@ -497,12 +722,24 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
     if (action) action();
   }
   function prepareFrames() {
+    if (pageLayout) {
+      panels = pageLayout.panels;
+      return;
+    }
     const key = pagePath(current);
     const speech = dialogues.checked;
+    const stored = window.PanelOffline?.pagePanels?.(active.id,current);
+    const target = window.PanelOffline?.panelTarget?.(active.id,current);
+    const layoutKey = target ? key+'/'+target.token : key;
+    if (stored) remember(serverFrames,layoutKey,stored);
+    else loadLayout(layoutKey);
     if (speech) loadDialogues();
+    // Saved geometry is immediately usable, even while the worker is
+    // locating speech. Its later result can add dialogue stops only.
+    if (!panels.length && serverFrames.has(layoutKey)) panels = serverFrames.get(layoutKey);
     const service = window.PanelAnalysis;
-    if (!service || (frameCache.has(key) && (!speech || dialogueCache.has(key)))) {
-      panels = service ? frameCache.get(key) : detectFrames(frameCache,window.PanelDetector,800);
+    if (!service || ((serverFrames.has(layoutKey) || frameCache.has(key)) && (!speech || dialogueCache.has(key)))) {
+      panels = serverFrames.get(layoutKey) || (service ? frameCache.get(key) : detectFrames(frameCache,window.PanelDetector,800));
       return;
     }
     // Keep the decoded page visible. A late result must not affect a newer
@@ -517,7 +754,7 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
       }
       if (panels.length) reflow({preserveZoom:true});
       else {
-        panels = frameCache.get(key) || [];
+        panels = serverFrames.get(layoutKey) || frameCache.get(key) || [];
         frames = pageSteps();
         frame = enteredBackwards && frames.length ? frames.length-1 : 0;
         showFrame();
@@ -526,7 +763,10 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
     });
   }
   function applyMode() {
-    if (!guided()) cancelDialogues();
+    if (!guided()) {
+      cancelDialogues();
+      cancelLayout();
+    }
     analysis = null;
     gesture = null;
     resetZoom();
@@ -553,7 +793,7 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
     const zoom = localStorage.getItem('panel.dialogueMotion');
     dialogueMotion.checked = zoom == null ? movement !== 'instant' : zoom === 'true';
   } catch {}
-  dialogues.onchange = () => {
+  function onDialoguesChange() {
     if (!dialogues.checked) cancelDialogues();
     try { localStorage.setItem('panel.smartDialogues',String(dialogues.checked)); } catch {}
     if (guided() && window.PanelAnalysis && (analysis || panels.length)) {
@@ -568,28 +808,28 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
     }
     reflow();
     if (!analysis) finishAnalysis();
-  };
+  }
   function saveDialogueMotion() {
     try { localStorage.setItem('panel.dialogueMotion',String(dialogueMotion.checked)); } catch {}
   }
-  dialogueMotion.onchange = () => {
+  function onDialogueMotionChange() {
     saveDialogueMotion();
     focusFrame();
-  };
-  motion.onchange = () => {
+  }
+  function onMotionChange() {
     // Keep an explicit legacy instant choice separate from future frame changes.
     saveDialogueMotion();
     try { localStorage.setItem('panel.readingMotion',motion.value); } catch {}
     focusFrame();
-  };
-  mode.onchange = () => {
+  }
+  function onModeChange() {
     localFront = false;
     try { localStorage.setItem('panel.readingMode',mode.value); } catch {}
     if (analysis) window.PanelAnalysis.cancel();
     enteredBackwards = false;
     pendingAction = null;
     applyMode();
-  };
+  }
   const chapterAt = n => chaptersByBook.get(active.id)?.find(({source}) =>
     n >= source.page && n <= source.last);
   // A chapter link follows the chosen reading order. Opening a whole volume
@@ -609,9 +849,14 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
     return null;
   }
   function showChapter() {
-    const hasContents = chaptersByBook.has(active.id);
+    const single = issueOnlyIds.has(active.id);
+    const hasContents = !single && chaptersByBook.has(active.id);
     contentsButton.hidden = !hasContents;
     $('#readerTitle').hidden = hasContents;
+    if (single) {
+      const progress = arc ? ' · Арка '+arc.books.filter(window.smartIsRead).length+' из '+arc.books.length : '';
+      $('#readerTitle').textContent = active.title + progress;
+    }
     if (!hasContents) return;
     const chapter = chapterAt(current);
     const title = chapter?.issue.title || active.title;
@@ -648,6 +893,7 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
   function turn(n,{fromSync=false,crossing=false,backwards=false,opening=false,reverseCover} = {}) {
     if (!active) return;
     clearCover();
+    cancelLayout();
     enteredBackwards = backwards;
     pendingAction = null;
     analysis = null;
@@ -660,15 +906,19 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
       if (source) n = Math.min(source.last,Math.max(source.page,n));
     }
     current = Math.max(1,Math.min(active.pages,Math.trunc(n)||1));
+    // Physical covers are numbered pages, including on resume and reverse turns.
+    pageLayout = layoutQueue.reviewedPage(active,current);
+    localFront = !!pageLayout?.cover;
     const chapter = chapterAt(current);
     if (opening && chapter?.source.page === current) {
       // Local chapter thumbnails are derived from the first physical page.
       // Keep that page full-size and don't insert a second, smaller copy.
-      localFront = !!chapter.issue.localIssue;
+      localFront ||= !!chapter.issue.localIssue;
       failedCover = null;
       issueCover = coverArt(chapter);
     }
-    if (fromSync || issueCover) translator?.watch();
+    const watchTranslation = !fromSync && !issueCover && pageLayout?.editorial!==active.id;
+    if (!watchTranslation) translator?.watch();
     else translator?.watch(active.id,current,chapter?.source,false);
     panel.dataset.page = current;
     panel.dataset.bookId = active.id;
@@ -694,6 +944,8 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
     }
     if (!issueCover && warm && !preload && !warm.complete) warm.removeAttribute('src');
     const next = preload ? warm : new Image();
+    // Restoring progress must not start a paid analysis.
+    requestedImage = fromSync ? next : undefined;
     if (!issueCover) warm = null;
     next.id = 'pageImage';
     next.draggable = false;
@@ -705,7 +957,7 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
       if (next !== image || !active) return;
       next.onload = next.onerror = null;
       paper.classList.remove('loading');
-      if (!issueCover) {
+      if (!issueCover && !pageLayout) {
         pageDialogues = window.PanelOffline?.pageDialogues?.(active.id,current);
         translationBoxes = window.PanelOffline?.translationDialogues?.(active.id,current);
       }
@@ -716,7 +968,8 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
         return;
       }
       translate.disabled = false;
-      if (!fromSync) translator?.watch(active.id,current,chapter?.source,true);
+      refineControl();
+      if (watchTranslation) translator?.watch(active.id,current,chapter?.source,true);
       loadTranslation();
       if (!fromSync) {
         active.page = current;
@@ -743,7 +996,7 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
         warm.fetchPriority = 'low';
         warm.src = pagePath(current + 1);
       }
-      if (!analysis) finishAnalysis();
+      if (!analysis || frames.length) finishAnalysis();
     };
     next.onerror = () => {
       if (next !== image || !active) return;
@@ -776,7 +1029,7 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
   }
   function step(direction, sheet = false) {
     if (issueCover && direction > 0) return turn(current);
-    if (!sheet && !issueCover && guided() && (analysis || paper.classList.contains('loading'))) {
+    if (!sheet && !issueCover && guided() && ((analysis && !frames.length) || paper.classList.contains('loading'))) {
       pendingAction = () => step(direction);
       return;
     }
@@ -823,6 +1076,7 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
       if (!active) return;
       active = null;
       clearCover();
+      cancelLayout();
       analysis = pendingAction = null;
       window.PanelAnalysis?.cancel();
       translator?.watch();
@@ -1086,7 +1340,9 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
     waiting: ['reconcile','Сохраняем изменения'],
     busy: ['reconcile','Проверяем прогресс на плате']
   };
-  function showSyncStatus(name) {
+  function showSyncStatus(name,supportsAnalysis) {
+    if (name==='ok') canRefine = !!supportsAnalysis;
+    refineControl();
     if (syncButton.dataset.state === name) return;
     const [symbol, message] = labels[name];
     syncButton.dataset.state = name;
@@ -1121,11 +1377,12 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
     const records = JSON.parse(new TextDecoder().decode(bytes));
     if (!Array.isArray(records) || !records.length) return;
     const ids = new Set();
-    setLocalBooks(records.map(({id,title,pages},index) => {
+    setLocalBooks(records.map(({id,title,pages,arc},index) => {
       if (!/^[a-z0-9][a-z0-9-]{0,80}$/.test(id) || ids.has(id) ||
           typeof title !== 'string' || !Number.isInteger(pages) || pages < 1) throw Error();
       ids.add(id);
-      return {id,title,pages,local:true,position:index+1,series:localTab,cover:'library/' + id + '/cover.jpg'};
+      return {id,title,pages,...(arc && validArc(arc) ? {arc} : {}),local:true,
+        position:index+1,series:localTab,cover:window.PanelOffline.coverURL(id)};
     }));
     await window.PanelMatches.connect(bytes,records);
     restoreLocal();
@@ -1153,5 +1410,5 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
     } catch { setProgressSync(null); }
   }
   loadShelf().catch(() => notify('Не удалось загрузить список комиксов с платы. Обнови страницу.'))
-    .finally(() => { render(); route(); window.PanelSmart?.libraryReady(); });
+    .finally(() => { render(); layoutQueue.start(localBooks); route(); window.PanelSmart?.libraryReady(); });
 })();

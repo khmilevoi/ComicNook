@@ -1,0 +1,140 @@
+const {scriptSource} = require('../tools/script-source.cjs');
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {runInNewContext} = require('node:vm');
+const {validatePanels,panelVersion} = require('../src/offline.js').create({supported:false});
+const panels = [{x:0,y:0,w:1,h:1}];
+const target = (page,bookId='sample') => ({bookId,page,token:bookId+'/'+page,sha256:'b'.repeat(64)});
+const ok = {ok:true,json:async () => ({panels,sha256:'b'.repeat(64),version:panelVersion})};
+const item = {bookId:'sample',first:1,last:3,done:3,panels:0};
+
+function fixture(pages,fetch,online=true) {
+  const calls = [], saved = new Map(), events = {}, timers = [];
+  let now = 0;
+  const listen = (event,fn) => events[event] = fn;
+  const navigator = {onLine:online,connection:{addEventListener:listen}};
+  const document = {addEventListener:listen};
+  function physical(id,page) {
+    return pages.find(t => t.bookId===(id==='alias'?'sample':id) && t.page===page);
+  }
+  const store = {
+    validatePanels,panelVersion,subscribe(fn){events.commit = fn;fn();},
+    panelTarget:physical,
+    pagePanels:(id,n)=>saved.get(physical(id,n)?.token),
+    missingPanels:()=>pages.filter(t=>!saved.has(t.token)),
+    async storePagePanels(t,result) {
+      saved.set(t.token,result.panels);
+      events.commit();
+      return true;
+    }
+  };
+  const window = {
+    PanelOffline:store, addEventListener:listen,
+    fetch(path,options) {
+      calls.push({path,headers:options.headers,body:JSON.parse(options.body)});
+      return fetch(calls.length);
+    },
+    setTimeout(fn,delay) { timers.push({fn,delay}); return timers.length; }
+  };
+  const queue = runInNewContext(scriptSource('jev')+'\nlayoutQueue',{
+    window,navigator,document,AbortSignal,Date:{now:()=>now},
+    weaponXLayout:(_,page)=>page===4 ? {} : undefined,newXMenLayout(){},paxAmericanaLayout(){},
+    editorialLayout:(book,page,hash)=>book.id==='sample' && hash==='c'.repeat(64) ?
+      {editorial:book.id,page} : undefined
+  });
+  queue.start([{id:'sample',local:true,pages:4},{id:'remote',local:false,pages:1}]);
+  function next() {
+    assert.equal(timers.length,1);
+    const {fn,delay} = timers.shift();
+    now += delay;
+    return fn();
+  }
+  return {queue,timers,next,calls,saved,events,navigator,document};
+}
+
+test('existing and newly saved pages are queued serially, skipping reviewed and remote pages',async () => {
+  const pages = [target(4),target(1,'remote'),target(1),target(2)];
+  const {queue,next,calls,events,timers} = fixture(pages,()=>ok);
+  assert.equal(queue.status(item),'');
+  await next();
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].path,'/api/jev/panels');
+  assert.equal(calls[0].headers['X-Panel-Background'],'1');
+  assert.equal(calls[0].headers['X-Panel-SHA256'],pages[2].sha256);
+  assert.equal(queue.status({...item,panels:1}),'Кадры 1/3');
+  await next();
+  await next();
+  assert.equal(timers.length,0);
+  pages.push(target(3));
+  events.commit();
+  await next();
+  assert.deepEqual(calls.map(c=>c.body.page),[1,2,3]);
+  assert.ok(calls.every(c=>c.body.id==='sample'));
+});
+
+test('физическая копия передаёт редакционную разметку алиасу до замены JPEG',async () => {
+  const physical = {...target(1),sha256:'c'.repeat(64)};
+  const {queue,next,calls,events} = fixture([physical],()=>ok);
+  const alias = {id:'alias',pages:1,local:true};
+  assert.equal(queue.reviewedPage(alias,1).editorial,'sample');
+  await next();
+  assert.equal(calls.length,0);
+  physical.sha256='b'.repeat(64);
+  assert.equal(queue.reviewedPage(alias,1),undefined);
+  events.commit();
+  await next();
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].body.id,'sample');
+});
+
+test('foreground shares a physical alias request and bypasses pending background work',async () => {
+  let resolve;
+  const {queue,next,calls} = fixture([target(1),target(2)],n=>n===1 ? new Promise(r=>resolve=r) : ok);
+  const job = next();
+  const controller = new AbortController();
+  const alias = queue.read('alias',1,controller.signal);
+  await queue.read('sample',2,controller.signal);
+  assert.equal(calls.length,2);
+  assert.equal(calls[1].headers['X-Panel-Background'],undefined);
+  resolve(ok);
+  await job;
+  assert.deepEqual(await alias,panels);
+  assert.deepEqual(await queue.read('alias',1,controller.signal),panels);
+  await next();
+  assert.equal(calls.length,2);
+});
+
+test('offline, hidden and data saver pause work, reconnect resumes with server backoff',async () => {
+  const {navigator,document,timers,events,next,queue,calls} = fixture([target(1)],n=>
+    n===1 ? {ok:false,status:429,headers:{get:()=> '60'}} : ok,false);
+  assert.equal(timers.length,0);
+  navigator.onLine=true;
+  document.hidden=true;
+  events.online();
+  document.hidden=false;
+  navigator.connection.saveData=true;
+  events.visibilitychange();
+  assert.equal(timers.length,0);
+  navigator.connection.saveData=false;
+  events.change();
+  await next();
+  events.commit();
+  events.pageshow();
+  assert.equal(timers[0].delay,60000);
+  assert.match(queue.status(item),/недоступно/);
+  await next();
+  assert.equal(calls.length,2);
+  assert.equal(queue.status({...item,panels:1}),'Кадры 1/3');
+});
+
+test('stale physical pages never block the next download or relaunch on unrelated commits',async () => {
+  const {next,calls,saved,events} = fixture([target(1),target(2),target(3)],n=>
+    n===1 ? {ok:false,status:409} : n===2 ? {ok:false,status:404,headers:{get:()=> '1'}} : ok);
+  await next();
+  await next();
+  await next();
+  events.commit();
+  await next();
+  assert.deepEqual(calls.map(c=>c.body.page),[1,2,3]);
+  assert.equal(saved.size,1);
+});

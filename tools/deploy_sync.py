@@ -30,6 +30,7 @@ SOURCES = {
     "sync/server.cjs": "sync/server.cjs",
     "sync/client.js": "sync/client.js",
     "sync/translation.cjs": "sync/translation.cjs",
+    "sync/reviewed.cjs": "sync/reviewed.cjs",
     **{"public/" + name: "public/" + name for name in WEB_FILES},
 }
 
@@ -45,7 +46,7 @@ compose = ['docker','compose','-p','panel-comics']
 address = 'http://192.168.50.10:8731'
 catalog = library/'index.json'
 page = 'public/index.html'
-api_files = ['sync/server.cjs','sync/client.js','sync/translation.cjs']
+api_files = ['sync/server.cjs','sync/client.js','sync/translation.cjs','sync/reviewed.cjs']
 files = ['compose.yaml','default.conf',*api_files,*web_files]
 preserved = {*web_files,api_files[1]} if request['server_only'] else set()
 require(set(files)-preserved==set(request['files']), 'Unexpected release contents')
@@ -108,7 +109,8 @@ def check_catalog():
 
 def check_api_files(cid, base):
     for local, inside in [(catalog,'/library/index.json'),(base/api_files[0],'/app/server.cjs'),
-                          (base/api_files[1],'/app/client.js'),(base/api_files[2],'/app/translation.cjs')]:
+                          (base/api_files[1],'/app/client.js'),(base/api_files[2],'/app/translation.cjs'),
+                          (base/api_files[3],'/app/reviewed.cjs')]:
         require(command('docker','exec',cid,'sha256sum',inside).split()[0]==sha(read(local)),
                 'Container mount mismatch: '+inside)
 
@@ -191,7 +193,8 @@ for (const [url,cache,type] of [
                    '-v',str(library)+':/library:ro',
                    '-v',str(stage/api_files[0])+':/app/server.cjs:ro',
                    '-v',str(stage/api_files[1])+':/app/client.js:ro',
-                   '-v',str(stage/api_files[2])+':/app/translation.cjs:ro',node,'node','/app/server.cjs')
+                   '-v',str(stage/api_files[2])+':/app/translation.cjs:ro',
+                   '-v',str(stage/api_files[3])+':/app/reviewed.cjs:ro',node,'node','/app/server.cjs')
         check_api_files(api_id,stage)
         print('Node/SQLite',command('docker','exec',api_id,'node','-p',
               'process.version+" / "+process.versions.sqlite'),flush=True)
@@ -323,7 +326,7 @@ before=snapshot()
 desired={k:base64.b64decode(v,validate=True) for k,v in request['files'].items()}
 was_sync=before['default.conf'] is not None
 require(all((before[k] is not None)==was_sync for k in api_files[:2]), 'Incomplete previous configuration')
-require(was_sync or before[api_files[2]] is None, 'Unexpected translation module')
+require(was_sync or all(before[k] is None for k in api_files[2:]), 'Unexpected translation module')
 if not was_sync:
     require(sha(before['compose.yaml'])=='3089ba85fa4e13ea60384d28d8799abec5ec00a51a256328108b581a4ce0e0ea',
             'Unexpected original Compose configuration')

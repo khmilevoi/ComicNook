@@ -8,7 +8,7 @@ const target = (page,bookId='sample') => ({bookId,page,token:bookId+'/'+page,sha
 const ok = {ok:true,json:async () => ({panels,sha256:'b'.repeat(64),version:panelVersion})};
 const item = {bookId:'sample',first:1,last:3,done:3,panels:0};
 
-function fixture(pages,fetch,online=true) {
+function fixture(pages,fetch,online=true,layout) {
   const calls = [], saved = new Map(), events = {}, timers = [];
   let now = 0;
   const listen = (event,fn) => events[event] = fn;
@@ -30,15 +30,20 @@ function fixture(pages,fetch,online=true) {
   };
   const window = {
     PanelOffline:store, addEventListener:listen,
+    navigator,location:layout && {protocol:'https:'},
     fetch(path,options) {
+      if (path.endsWith('/layout')) return layout(path);
       calls.push({path,headers:options.headers,body:JSON.parse(options.body)});
       return fetch(calls.length);
     },
     setTimeout(fn,delay) { timers.push({fn,delay}); return timers.length; }
   };
-  const queue = runInNewContext(scriptSource('jev')+'\nlayoutQueue',{
-    window,navigator,document,AbortSignal,Date:{now:()=>now},
+  const modules = layout ? ['reviewed-layout','editorial','jev'] : ['jev'];
+  const queue = runInNewContext(modules.map(scriptSource).join('\n')+'\nlayoutQueue',{
+    window,navigator,document,AbortSignal,TextDecoder,Date:{now:()=>now},
     weaponXLayout:(_,page)=>page===4 ? {} : undefined,newXMenLayout(){},paxAmericanaLayout(){},
+    arkham:{id:'bundled',pages:[]},
+    createEditorialStore:()=>({get(){},prepare(){},invalidate(){}}),
     editorialLayout:(book,page,hash)=>book.id==='sample' && hash==='c'.repeat(64) ?
       {editorial:book.id,page} : undefined
   });
@@ -51,6 +56,36 @@ function fixture(pages,fetch,online=true) {
   }
   return {queue,timers,next,calls,saved,events,navigator,document};
 }
+
+test('предпросмотр и фоновый Jev дожидаются одной разметки, алиас сверяет SHA',async () => {
+  const calls = [], physical = target(1);
+  const alias = {id:'alias',pages:1,local:true};
+  const layout = path => {
+    calls.push(path);
+    const id = path.split('/')[3];
+    return Response.json({version:1,id,count:id==='sample'?4:1,
+      pages:id==='sample'?{1:[physical.sha256,[[0,0,10000,10000]],[]]}:{}});
+  };
+  const {queue,next,calls:jev} = fixture([physical],()=>ok,true,layout);
+  await Promise.all([next(),queue.prepare(alias,1),queue.read('sample',1,new AbortController().signal)]);
+  assert.deepEqual(calls,['/api/translation/sample/layout','/api/translation/alias/layout']);
+  assert.deepEqual(jev,[]);
+  assert.equal(queue.reviewedPage(alias,1).editorial,'sample');
+  physical.sha256='d'.repeat(64);
+  assert.equal(queue.reviewedPage(alias,1),undefined);
+  await next();
+  assert.equal(jev.length,1);
+});
+
+test('резервный ответ Jev с ручными кадрами не записывается в машинный кэш',async () => {
+  const {next,calls,saved} = fixture([target(1)],()=>({
+    ok:true,json:async()=>({...await ok.json(),editorial:true})
+  }));
+  await next();
+  await next();
+  assert.equal(calls.length,1);
+  assert.equal(saved.size,0);
+});
 
 test('existing and newly saved pages are queued serially, skipping reviewed and remote pages',async () => {
   const pages = [target(4),target(1,'remote'),target(1),target(2)];

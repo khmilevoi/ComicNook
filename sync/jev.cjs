@@ -96,7 +96,7 @@ function budget(db,usd) {
 
 module.exports = function createJev(db,catalog,readCatalog,{
   keyFile=process.env.JEV_API_KEY_FILE, monthlyUSD=process.env.JEV_MONTHLY_USD ?? '5',
-  request=fetch, geometry, now=Date.now
+  request=fetch, geometry, now=Date.now, pageLayout
 }={}) {
   if (!catalog) return null;
   const root = dirname(catalog);
@@ -203,6 +203,11 @@ module.exports = function createJev(db,catalog,readCatalog,{
     let bytes,key;
     reading++;
     try {
+      const ready = await pageLayout?.(id,page);
+      if (ready) {
+        check(ready.sha256===sha256);
+        return {...ready,version,editorial:true};
+      }
       bytes=await source(root,id,page);
       check(createHash('sha256').update(bytes).digest('hex')===sha256);
       if (keyFile) {
@@ -226,7 +231,7 @@ module.exports = function createJev(db,catalog,readCatalog,{
     const background=headers['x-panel-background']==='1';
     const expected=headers['x-panel-sha256'];
     const fail=(status,seconds)=>res.writeHead(status,seconds ? {'Retry-After':String(seconds)} : {}).end();
-    if (!keyFile) return fail(503,3600);
+    if (!keyFile && !pageLayout) return fail(503,3600);
     const missing=()=>res.writeHead(404,{'X-Panel-Missing':'1'}).end();
     if (!idOK(id) || !Number.isSafeInteger(page) || page<1 ||
         Object.keys(body).length!==2 ||
@@ -237,6 +242,16 @@ module.exports = function createJev(db,catalog,readCatalog,{
       reading++;
       try {
         if (!(page<=readCatalog().get(id))) return missing();
+        // Старые клиенты и фоновые запросы могут прийти раньше GET layout.
+        // Не записываем редакторские рамки в общий кэш модели.
+        const ready = await pageLayout?.(id,page);
+        if (ready) {
+          const {sha256,panels} = ready;
+          if (expected && expected!==sha256) return fail(409);
+          return res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'})
+            .end(JSON.stringify({panels,version,sha256,editorial:true}));
+        }
+        if (!keyFile) return fail(503,3600);
         key=(await readFile(keyFile,'utf8').catch(()=>'')).trim();
         if (!/^[!-~]{1,2048}$/.test(key)) return fail(503,3600);
         try {

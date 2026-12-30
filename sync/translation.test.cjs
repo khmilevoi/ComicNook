@@ -74,6 +74,113 @@ function publish(testBook,n,bytes,dialogues=[]) {
   return {output,manifest,row,revision};
 }
 
+test('editorial layout is read-only, scoped by edition and source, and independent of translated JPEGs',async t=>{
+  let calls = 0;
+  const book = await setup(t,null,false,async()=>{calls++;});
+  const {source,get,geometry} = book;
+  writeFileSync(source(1),picture(1));
+  writeFileSync(source(2),picture(2));
+  const path = '/book/layout';
+  const empty = {version:1,id:'book',count:4,pages:{}};
+  assert.deepEqual(await (await get(path)).json(),empty);
+  assert.equal((await get('/unknown/layout')).status,404);
+  assert.equal((await get(path+'?ignored=1')).status,404);
+  const {output,manifest,row} = publish(book,1,picture(11));
+  // Existing translations without frames are still served, but have no layout.
+  assert.deepEqual(await (await get(path)).json(),empty);
+  const frames = [[0,0,5000,10000,0,0,5000,0,4000,10000,0,10000],[5000,0,10000,10000]];
+  const box = {x:.1,y:.3,w:.1,h:.2,bubble:{x:.08,y:.19,w:.15,h:.4}};
+  const text = [[1000,3000,2000,5000,800,1900,2300,5900]];
+  const second = {source:sha(picture(2)),frames,dialogues:[{...box,private:'discard'}]};
+  const replace = pages=>writeFileSync(manifest,JSON.stringify({id:'book',pages}));
+  replace({1:{...row,frames},2:second});
+  rmSync(output);
+  const response = await get(path), raw = await response.text();
+  assert.equal(response.status,200);
+  assert.equal(response.headers.get('cache-control'),'no-store');
+  const etag = '"'+sha(raw)+'"';
+  assert.equal(response.headers.get('etag'),etag);
+  assert.deepEqual(JSON.parse(raw),{...empty,pages:{1:[row.source,frames,[]],2:[second.source,frames,text]}});
+  assert.deepEqual(await (await geometry(2)).json(),{dialogues:[box]});
+  assert.equal(calls,0);
+  const url = response.url;
+  const poll = ()=>fetch(url,{headers:{'If-None-Match':etag}});
+  const hit = await poll();
+  assert.equal(hit.status,304);
+  assert.equal(hit.headers.get('etag'),etag);
+  assert.equal((await fetch(url,{headers:{Origin:'https://example.org'}})).status,403);
+  assert.equal((await fetch(url,{method:'POST'})).status,404);
+  writeFileSync(source(1),picture(5));
+  assert.deepEqual(await (await poll()).json(),{...empty,pages:{2:[second.source,frames,text]}});
+  replace({});
+  assert.deepEqual(await (await poll()).json(),empty);
+});
+
+test('a transient source read failure never publishes a partial layout or poisons the SHA cache',async t=>{
+  const book = await setup(t,null,false,async()=>{});
+  const {source,get} = book;
+  for (const n of [1,2]) writeFileSync(source(n),picture(n));
+  const {manifest} = publish(book,1,picture(11));
+  const frames = [[0,0,10000,10000]];
+  const row = n=>({source:sha(picture(n)),frames});
+  writeFileSync(manifest,JSON.stringify({id:'book',pages:{1:row(1),2:row(2)}}));
+  const fs = require('node:fs/promises');
+  const open = fs.open;
+  let attempts = 0;
+  t.mock.method(fs,'open',async(path,...args)=>{
+    if (path===source(2) && ++attempts===1) throw Error('EIO');
+    return open(path,...args);
+  });
+  assert.equal((await get('/book/layout')).status,503);
+  const pages = (await (await get('/book/layout')).json()).pages;
+  assert.deepEqual(Object.keys(pages),['1','2']);
+  assert.equal((await get('/book/layout')).status,200);
+  assert.equal(attempts,2);
+});
+
+test('layout-only releases leave paid state independent and geometry follows manifest rollback',async t=>{
+  let calls = 0;
+  const book = await setup(t,async(_,out)=>{calls++;writeFileSync(out,'machine');});
+  const {source,get,post,wait} = book;
+  writeFileSync(source(1),picture(1));
+  writeFileSync(source(2),picture(2));
+  const {manifest,row,revision} = publish(book,1,picture(11));
+  const frames = [[0,0,10000,10000]];
+  const old = [{x:0,y:0,w:.5,h:.1}], next = [{x:.5,y:.8,w:.2,h:.2}];
+  const replace = dialogues=>writeFileSync(manifest,JSON.stringify({id:'book',pages:{
+    1:{...row,frames,dialogues},2:{source:sha(picture(2)),frames}
+  }}));
+  const header = async()=>JSON.parse((await get('/book/1.jpg?revision='+revision)).headers.get('x-panel-dialogues'));
+  replace(old);
+  await wait({ready:[1],revisions:{1:revision}});
+  const etag = (await get('/book/layout')).headers.get('etag');
+  assert.deepEqual(await header(),old);
+  replace(next);
+  assert.notEqual((await get('/book/layout')).headers.get('etag'),etag);
+  assert.deepEqual(await header(),next);
+  replace(old);
+  assert.equal((await get('/book/layout')).headers.get('etag'),etag);
+  assert.deepEqual(await header(),old);
+  assert.equal(calls,0);
+  assert.equal((await post({page:2})).status,202);
+  await wait({ready:[1,2],revisions:{1:revision}});
+  assert.equal(calls,1);
+});
+
+test('bad editorial frames never invalidate an existing translation or leak arbitrary fields',async t=>{
+  const book = await setup(t,null,false,async()=>{throw Error();});
+  writeFileSync(book.source(1),picture(1));
+  const {manifest,row} = publish(book,1,picture(11));
+  const full = [0,0,10000,10000];
+  for (const frames of [[],[null],[[0,0,0,10000]],[[0,0,1.1,10000]],[[0,0,10000,10001]],
+    [[0,0,1,1,0,0,2,0,1,1]],[[...full,0,0,1,1,2,2]],[[...full,0,0,1,0,1,1,2]],
+    [[...full,...Array(130).fill(1)]],Array(129).fill(full)]) {
+    writeFileSync(manifest,JSON.stringify({id:'book',pages:{1:{...row,frames}}}));
+    assert.deepEqual((await (await book.get('/book/layout')).json()).pages,{});
+    assert.equal((await book.get('/book/1.jpg')).status,200);
+  }
+});
+
 test('reviewed pages, metadata and revisions remain available without a key or a worker',async t=>{
   let calls = 0;
   const book = await setup(t,null,false,async()=>{calls++;});

@@ -118,6 +118,8 @@ test('activating a new build replaces only old shells and still serves both save
   assert.deepEqual([...stores.keys()].sort(), ['another-app', 'panel-covers-v1', 'panel-shell-new']);
   server.online = false;
   assert.equal(await (await next.read('index.html?resume=1', 'navigate')).text(), 'new');
+  assert.equal(await (await next.read('#read/volume/2', 'navigate')).text(), 'new');
+  assert.equal(await (await next.read('index.html#downloads', 'navigate')).text(), 'new');
   assert.deepEqual(await (await next.read(catalog)).json(), [book]);
   requests.length = 0;
   assert.equal(await (await next.read('library/volume/cover.jpg')).text(), 'cover');

@@ -98,7 +98,7 @@
     // prefetched image, a remote bookmark or a hidden page is not reading it.
     let reading, dwell;
     const visible = () => !env.document?.hidden && !env.document?.querySelector('dialog[open],#reader[hidden],#pageImage[hidden]');
-    function watch(id,page,source,loaded) {
+    function watch(id,page,source,loaded,reviewed) {
       const first = source?.page ?? page, last = source?.last ?? page;
       if (!id || reading?.id!==id || reading.first!==first || reading.last!==last) {
         env.clearTimeout(dwell);
@@ -107,6 +107,7 @@
       if (!reading) return;
       reading.page = page;
       reading.loaded = loaded;
+      reading.reviewed = reviewed;
       resume();
     }
     function resume() {
@@ -136,12 +137,12 @@
             !issue.loaded || issue.deadline==null || unavailable() || !visible()) return;
         const current = issue.page;
         const skip = new Set([...ready,...failed]);
-        const priority = !skip.has(current) && !store.translated(id,current);
+        const priority = !skip.has(current) && !store.translated(id,current) && !issue.reviewed?.(current);
         const pages = priority ? [current] : [];
         if (!issue.submitted) {
           for (const n of pending) skip.add(n);
           for (let n=first;n<=last;n++) {
-            if (n!==current && !skip.has(n) && !store.translated(id,n)) pages.push(n);
+            if (n!==current && !skip.has(n) && !store.translated(id,n) && !issue.reviewed?.(n)) pages.push(n);
           }
         }
         if (pages.length) {

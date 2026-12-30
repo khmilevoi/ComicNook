@@ -132,9 +132,10 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
       if (!cached && !repair && (!explicit || translationPaused || editorial)) {
         state = await translator.check(id,page,controller.signal);
         if (controller !== lookup) return;
-        translationPaused = !editorial && state === 'paused';
+        translationPaused = state === 'paused';
       }
-      if (explicit && !cached && !editorial && state !== 'ready') {
+      // Наличие кадров не гарантирует готовый перевод. Отдельный запрос — только по кнопке.
+      if (explicit && !cached && state !== 'ready' && !(editorial && state==='pending')) {
         if (translationPaused) {
           if (!translator.confirmResume(active.title)) {
             waiting = false;
@@ -165,8 +166,8 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
         }
       } else if (!cached && !repair) {
         if (state !== 'ready') {
-          failed = !editorial && state === 'failed';
-          if (!editorial && state === 'pending') {
+          failed = state === 'failed';
+          if (state === 'pending' && (!editorial || (waiting && !explicit))) {
             poll = setTimeout(() => loadTranslation(),5000);
           } else {
             if (waiting) translationMessage(translationPaused ? 'Перевод остановлен.' :
@@ -917,8 +918,14 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
       failedCover = null;
       issueCover = coverArt(chapter);
     }
-    const watchTranslation = !fromSync && !issueCover && pageLayout?.editorial!==active.id;
-    if (!watchTranslation) translator?.watch();
+    const preparing = !issueCover && layoutQueue.prepare(active,current);
+    // JPEG загружается параллельно. Поздний ответ меняет только следующее открытие.
+    let deadline;
+    const prepared = preparing && Promise.race([preparing,new Promise(resolve => {
+      deadline = window.setTimeout(resolve,650);
+    })]).finally(()=>window.clearTimeout(deadline));
+    const watchTranslation = !fromSync && !issueCover;
+    if (!watchTranslation || pageLayout?.editorial===active.id) translator?.watch();
     else translator?.watch(active.id,current,chapter?.source,false);
     panel.dataset.page = current;
     panel.dataset.bookId = active.id;
@@ -953,9 +960,15 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
     if (issueCover) next.referrerPolicy = 'no-referrer';
     next.fetchPriority = 'high';
     next.decoding = 'async';
-    next.onload = () => {
+    next.onload = async () => {
       if (next !== image || !active) return;
       next.onload = next.onerror = null;
+      if (prepared) {
+        await prepared;
+        if (next !== image || !active) return;
+        pageLayout = layoutQueue.reviewedPage(active,current);
+        localFront ||= !!pageLayout?.cover;
+      }
       paper.classList.remove('loading');
       if (!issueCover && !pageLayout) {
         pageDialogues = window.PanelOffline?.pageDialogues?.(active.id,current);
@@ -969,7 +982,18 @@ import { panelAt, readingSteps, correspondingStep } from './zoom.js';
       }
       translate.disabled = false;
       refineControl();
-      if (watchTranslation) translator?.watch(active.id,current,chapter?.source,true);
+      if (watchTranslation && translator) {
+        // Даже по истечении времени ожидания не запускаем платную очередь раньше разметки.
+        const watch = () => {
+          if (next!==image || !active) return;
+          const book = active;
+          const reviewed = n=>layoutQueue.reviewedPage(book,n)?.editorial===book.id;
+          if (reviewed(current)) translator.watch();
+          else translator.watch(book.id,current,chapter?.source,true,reviewed);
+        };
+        if (preparing) preparing.then(watch);
+        else watch();
+      }
       loadTranslation();
       if (!fromSync) {
         active.page = current;

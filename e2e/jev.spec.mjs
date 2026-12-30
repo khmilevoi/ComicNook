@@ -6,7 +6,7 @@ test.use({
   launchOptions: { args: ['--disable-blink-features=BackgroundFetch'] },
 });
 
-test('Скачанные кадры доступны после перезагрузки без сети', async ({ page, context, origin }) => {
+async function blankBook(page, context, origin) {
   const jpeg = Buffer.from(
     await page.evaluate(() => {
       const canvas = document.createElement('canvas');
@@ -17,11 +17,16 @@ test('Скачанные кадры доступны после перезагр
     'base64',
   );
   const sha256 = createHash('sha256').update(jpeg).digest('hex');
-  const requests = [];
   await context.route(
     (url) => url.origin === origin && /^\/library\/orbit\/\d+\.jpg$/.test(url.pathname),
     (route) => route.fulfill({ contentType: 'image/jpeg', body: jpeg }),
   );
+  return sha256;
+}
+
+test('Скачанные кадры доступны после перезагрузки без сети', async ({ page, context, origin }) => {
+  const sha256 = await blankBook(page, context, origin);
+  const requests = [];
   await context.route(origin + '/api/jev/panels', (route) => {
     const req = route.request();
     requests.push([
@@ -59,4 +64,39 @@ test('Скачанные кадры доступны после перезагр
   await page.locator('#nextPage').click();
   await expect(page.locator('#frameStatus')).toHaveText('Кадр 1 из 2');
   expect(requests).toHaveLength(8);
+});
+
+test('Редакционные кадры новой книги работают сразу и после перезапуска без сети', async ({
+  page, context, origin,
+}) => {
+  const sha = await blankBook(page, context, origin);
+  const frames = [[0, 0, 10000, 5000], [0, 5000, 10000, 10000]];
+  const pages = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [i + 1, [sha, frames, []]]));
+  const requests = [];
+  await context.route(origin + '/api/translation/orbit/layout', (route) => {
+    requests.push('layout');
+    return route.fulfill({ json: { version: 1, id: 'orbit', count: 8, pages } });
+  });
+  await context.route(origin + '/api/jev/panels', (route) => {
+    requests.push('jev');
+    return route.fulfill({ status: 503 });
+  });
+  await page.addInitScript(() => localStorage.setItem('panel.readingMode', 'panels'));
+  await page.goto('/');
+  await page.waitForFunction(() => navigator.serviceWorker.controller?.state === 'activated');
+  await page.locator('[data-mode="volumes"]').click();
+  await page.getByRole('button', { name: 'Действия · Орбита' }).click();
+  await page.getByRole('button', { name: 'Скачать книгу · Орбита' }).click();
+  await expect(page.locator('#downloadList')).toContainText('Скачано · 8 стр.');
+  await page.getByRole('link', { name: 'Читать · Орбита' }).click();
+  for (const offline of [false, true]) {
+    if (offline) {
+      await context.setOffline(true);
+      await page.reload();
+    }
+    await expect(page.locator('#nextPage')).toHaveAttribute('aria-label', 'Первый кадр');
+    await page.locator('#nextPage').click();
+    await expect(page.locator('#frameStatus')).toHaveText('Кадр 1 из 2');
+    expect(requests).toEqual(['layout']);
+  }
 });

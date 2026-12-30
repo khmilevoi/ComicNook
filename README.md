@@ -82,6 +82,17 @@ Run `pnpm build` and serve only `public/` on a trusted network. Deploy the manif
 
 ### Optional services
 
+Готовый перевод и порядок чтения можно [загрузить на сервер](tools/REVIEWED.md)
+вместе или по отдельности. Читалка получает координаты при открытии книги
+и сохраняет их для офлайна. Для новой книги пересобирать Panel не потребуется.
+Сначала сверьте пакет с сервером без записи. Для первой публикации используйте
+`--expect none`. Для обновления вместо `none` укажите значение `before` из плана.
+
+```sh
+python tools/reviewed.py plan ./issue
+python tools/reviewed.py publish ./issue --expect none
+```
+
 - **[Progress sync](sync/README.md)** uses a shared SQLite profile for positions in local books, favorites and read status. **Добавить → Экспорт** saves a JSON backup that may include custom covers. Comic pages stay out of the backup. Import replaces the list after confirmation.
 - **[Russian translation](translation/README.md)** sends recognized text to DeepL and consumes the configured account's character quota. Reading an issue for three seconds or using **По пять** can queue translations. Manual downloads and **Целиком** alone do not request new translations. **RU 5/20** means five translated pages are available offline.
 

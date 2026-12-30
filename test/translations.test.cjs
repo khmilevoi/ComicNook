@@ -351,6 +351,13 @@ test('a rejected pause request does not report a stopped translation',async()=>{
   assert.equal(api.paused(item.bookId),false);
 });
 
+test('автоматический перевод выпуска пропускает отдельные редакционные страницы',async()=>{
+  const {api,tick,posts}=reader();
+  api.watch('book',3,{page:2,last:5},true,n=>n===2 || n===5);
+  await tick(3000);
+  assert.deepEqual(posts,[{id:'book',pages:[3],intent:'reading',priority:3}]);
+});
+
 test('visible dwell survives same-issue turns and prioritizes the current pending page',async()=>{
   const {api,tick,posts}=reader();
   const source={page:2,last:5};

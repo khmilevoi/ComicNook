@@ -105,7 +105,8 @@ module.exports = function analysis(db,catalog,readCatalog,jev,translation) {
     if (row.status==='pending') return reply(res,202,{status:'pending'});
     const layout = JSON.parse(row.layout_json), text = JSON.parse(row.translation_json);
     reply(res,200,{id:row.book_id,page:row.page,status:row.status,sha256:row.source_sha256,
-      panels:layout?.panels,version:layout?.version,dialogues:text?.after?.dialogues,
+      panels:layout?.panels,version:layout?.version,
+      dialogues:layout?.editorial ? layout.dialogues : text?.after?.dialogues,
       revision:text?.after?.revision,error:text?.error});
   }
   return {submit,status,close(){ closed = true; }};

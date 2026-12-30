@@ -84,6 +84,28 @@ test('manual analysis of a reviewed translation preserves it without using eithe
   assert.deepEqual(calls,[]);
 });
 
+test('layout-only pages bypass Jev and can still be translated on request',async t=>{
+  const {post,submit,result,calls,dir} = await setup(t,null);
+  const location = join(dir,'ru','reviewed','sample');
+  mkdirSync(location,{recursive:true});
+  const frames = [[0,0,10000,10000,0,0,10000,0,9000,10000,0,10000]];
+  const authored = [{x:.5,y:.6,w:.2,h:.1}];
+  writeFileSync(join(location,'manifest.json'),JSON.stringify({
+    id:'sample',pages:{1:{source:sha256,frames,dialogues:authored}}
+  }));
+  const page = {id:'sample',page:1};
+  const response = await post(page,'jev/panels',{'X-Panel-SHA256':sha256});
+  const expected = [{...full,polygon:[[0,0],[1,0],[.9,1],[0,1]]}];
+  assert.deepEqual(await response.json(),{sha256,version:'jev-1.16.0:layout-2',panels:expected,editorial:true});
+  assert.equal((await post(page,'jev/panels',{'X-Panel-SHA256':'a'.repeat(64)})).status,409);
+  assert.deepEqual(calls,[]);
+  const report = await result(await submit());
+  assert.deepEqual(report.panels,expected);
+  assert.deepEqual(report.dialogues,authored);
+  assert.ok(report.revision);
+  assert.deepEqual(calls,[['translate',true]]);
+});
+
 test('one manual job per pending page, then an independent comparison for every repeat',async t=>{
   const gate = Promise.withResolvers();
   const {post,submit,result,rows,calls,url} = await setup(t,gate.promise);

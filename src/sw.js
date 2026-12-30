@@ -194,7 +194,8 @@ self.addEventListener('fetch',event => {
   if (chapter) event.respondWith(numberedPage(request,chapter[1]));
   else if (thumbnail) event.respondWith(smallFile(request,thumbnail[1]));
   else if (path === catalog) event.respondWith(update(request,catalog,extend));
-  else if (/^(?:index\.html)?(?:\?.*)?$/.test(path) && request.mode === 'navigate') {
+  // Chromium сохраняет #read/... в URL навигации при перезагрузке открытой книги.
+  else if (request.mode === 'navigate' && /^(?:index\.html)?(?:[?#].*)?$/.test(path)) {
     event.respondWith(update(request,'',extend));
   } else if (files.has(request.url)) event.respondWith(smallFile(request,false));
   // All other traffic, including progress and external covers, bypasses the worker.

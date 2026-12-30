@@ -67,7 +67,8 @@ function server(path,catalogPath = process.env.CATALOG,translationOptions,jevOpt
   const db = new DatabaseSync(path);
   let jev, analysis;
   try {
-    jev = require('./jev.cjs')(db,catalogPath,()=>readCatalog(catalogPath),jevOptions);
+    jev = require('./jev.cjs')(db,catalogPath,()=>readCatalog(catalogPath),
+      {...jevOptions,pageLayout:translation.pageLayout});
     if (jev?.detailed) analysis = require('./analysis.cjs')(db,catalogPath,()=>readCatalog(catalogPath),jev,translation);
   } catch {
     console.error('Panel layout service unavailable');

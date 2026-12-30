@@ -166,7 +166,7 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
   async function dialogues(res,{id,page:n,...extra}) {
     if (Object.keys(extra).length || !idOK(id) || !Number.isSafeInteger(n) ||
         n<1 || !(readCatalog()?.get(id)>=n)) return json(res,400,{status:'invalid'});
-    const page = await manual.page(id,n);
+    const page = await manual.pageLayout(id,n) || await manual.page(id,n);
     if (page) return json(res,200,{dialogues:page.dialogues});
     const version = stamp(id,n);
     if (!version) return json(res,404,{status:'missing'});
@@ -452,6 +452,19 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
     try {
       const post = req.method==='POST';
       if (post && req.url==='/api/translation/dialogues') return await dialogues(res,body ?? {});
+      const layout = !post && /^\/api\/translation\/([a-z0-9-]+)\/layout$/.exec(req.url);
+      if (layout) {
+        const id = layout[1];
+        const count = idOK(id) && readCatalog()?.get(id);
+        if (!count) return fail(404);
+        if (count>10000) return fail(400);
+        const data = await manual.layouts(id,count);
+        const etag = '"'+digest(data)+'"';
+        res.setHeader('ETag',etag);
+        res.setHeader('Cache-Control','no-store');
+        if (req.headers['if-none-match']===etag) return res.writeHead(304).end();
+        return res.writeHead(200,{'Content-Type':'application/json'}).end(data);
+      }
       if (!post && req.url.startsWith('/api/translation?')) {
         const query = new URLSearchParams(req.url.slice(req.url.indexOf('?')));
         const ids = query.get('ids')?.split(',');
@@ -540,7 +553,7 @@ module.exports = function translations(catalogPath,readCatalog,options={}) {
       json(res,200,manifest(id,limit,pages,review));
     } catch { fail(503); }
   }
-  return {handle,refine,reviewed:manual.page,close() {
+  return {handle,refine,reviewed:manual.page,pageLayout:manual.pageLayout,close() {
     clearTimeout(cooldown);
     signal.abort();
     for (const request of refinements.values()) request.reject(Error('interrupted'));

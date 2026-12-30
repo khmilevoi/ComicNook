@@ -1,18 +1,24 @@
-import { editorialLayout } from './editorial.js';
+import { editorialLayout, createEditorialStore } from './editorial.js';
 import { newXMenLayout } from './new-x-men.js';
 import { paxAmericanaLayout } from './pax-americana.js';
 import { weaponXLayout } from './weapon-x.js';
-
-function checkedLayout(book,page,sha256) {
-  return editorialLayout(book,page,sha256) ?? weaponXLayout(book,page) ??
-    newXMenLayout(book,page) ?? paxAmericanaLayout(book,page);
-}
 
 // Both readers and downloads request the physical JPEG. A visible reader
 // can join a saved page's job, but leaving the reader must not cancel it.
 function createLayoutQueue(env) {
   const store = env.PanelOffline;
   const books = new Map(), pending = new Map(), rejected = new Set(), reviewed = new Map();
+  const editorial = createEditorialStore(env,()=>reviewed.clear());
+  function checkedLayout(book,page,sha256) {
+    return editorialLayout(book,page,sha256,editorial.get(book.id)) ?? weaponXLayout(book,page) ??
+      newXMenLayout(book,page) ?? paxAmericanaLayout(book,page);
+  }
+  function prepare(book,page) {
+    const direct = editorial.prepare(book);
+    const source = store?.panelTarget?.(book.id,page)?.bookId;
+    const shared = source && source!==book.id && editorial.prepare(books.get(source));
+    if (direct || shared) return Promise.all([direct,shared]);
+  }
   let timer, deferredToken, running = false, retryAt = 0, unavailable = false, supported = false;
   const online = () => navigator.onLine !== false && !env.PanelDownloads?.offline;
   const allowed = () => online() && !document.hidden && !navigator.connection?.saveData;
@@ -78,6 +84,11 @@ function createLayoutQueue(env) {
         (target.sha256 && target.sha256!==result.sha256)) throw Error('Invalid layout');
     if (signal.aborted) return;
     supported = true;
+    // Редакционная разметка не должна остаться в кэше Jev после её отзыва.
+    if (result.editorial===true) {
+      if (target.token) rejected.add(target.token);
+      return;
+    }
     if (target.token && !await store.storePagePanels(target,result)) {
       // Deleted or replaced while the server was working.
       if (store.panelTarget(target.bookId,target.page)?.token===target.token &&
@@ -110,6 +121,13 @@ function createLayoutQueue(env) {
 
   async function read(bookId,page,signal) {
     if (store?.ready) await store.ready;
+    const book = books.get(bookId);
+    if (signal.aborted) return;
+    if (book) {
+      const loading = prepare(book,page);
+      if (loading) await loading;
+      if (reviewedPage(book,page)) return;
+    }
     if (signal.aborted) return;
     const saved = store?.pagePanels?.(bookId,page);
     if (saved) return saved;
@@ -134,6 +152,13 @@ function createLayoutQueue(env) {
     running = true;
     unavailable = false;
     try {
+      const loading = editorial.prepare(books.get(target.bookId));
+      if (loading) {
+        await loading;
+        if (!allowed() || !eligible(target.bookId,target.page) ||
+            store.pagePanels(target.bookId,target.page) ||
+            store.panelTarget(target.bookId,target.page)?.token!==target.token) return;
+      }
       const result = await request(target);
       deferredToken = result ? undefined : target.token;
     }
@@ -141,13 +166,14 @@ function createLayoutQueue(env) {
   }
   function start(catalog) {
     for (const book of catalog) books.set(book.id,book);
+    for (const event of ['online','pageshow']) env.addEventListener(event,editorial.invalidate);
     if (!books.size || !store?.missingPanels || !env.fetch) return;
     store.subscribe(schedule);
     for (const event of ['online','pageshow','panel:downloads']) env.addEventListener(event,schedule);
     document.addEventListener('visibilitychange',schedule);
     navigator.connection?.addEventListener?.('change',schedule);
   }
-  return {start,read,status,reviewedPage};
+  return {start,read,status,reviewedPage,prepare};
 }
 
 const layoutQueue = createLayoutQueue(window);

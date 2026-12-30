@@ -27,7 +27,7 @@ async function openReader(detect, mode = 'panels', movement, dialogues, dialogue
   const pending = new Map(), timers = new Map(), preference = {matches:false};
   let id = 0, now = 1;
   const window = {...element(),PanelAnalysis:service,PanelDetector:{detect},matchMedia:()=>preference,
-    PanelTranslations:options.translator,
+    PanelTranslations:options.translator,location:options.location,
     fetch:options.fetch,PanelOffline:{validatePanels,has:()=>false,...options.store},
     getComputedStyle:()=>({backgroundColor:'#090909'}),
     setTimeout(fn){ timers.set(++id,fn); return id; },
@@ -71,7 +71,7 @@ async function openReader(detect, mode = 'panels', movement, dialogues, dialogue
       $('#smartDialogues').onchange = props.onDialoguesChange;
       $('#dialogueMotion').onchange = props.onDialogueMotionChange;
     },
-    AbortController,AbortSignal,URL,setTimeout:window.setTimeout,clearTimeout:window.clearTimeout,
+    AbortController,AbortSignal,TextDecoder,URL,setTimeout:window.setTimeout,clearTimeout:window.clearTimeout,
     icon:id => ({id}),
     $,window,localStorage,location,history,navigator:{onLine:!options.offline,connection:{saveData:true}},
     document:{body:element(),querySelector:()=>null,createElement:()=>({
@@ -90,7 +90,7 @@ async function openReader(detect, mode = 'panels', movement, dialogues, dialogue
     render(){}, persist(){}, performance:{now:()=>now}
   });
   await new Promise(resolve => setImmediate(resolve));
-  if (!options.deferLoad) $('#pageImage').onload();
+  if (!options.deferLoad) await $('#pageImage').onload();
   return {$,window,localStorage,advance,pending,preference,localBooks,timers};
 }
 
@@ -317,6 +317,52 @@ test('редакционная страница обходится без Jev, O
   });
   await flush();
   assert.equal(cached.$('#pageImage').translation.src,'/cached.jpg');
+});
+
+const manualEdition = {version:1,id:'sample',count:3,pages:{
+  2:['b'.repeat(64),[[0,0,5000,10000],[5000,0,10000,10000]],[]]
+}};
+test('новая редакционная разметка гасит автоматику, перевод без готового JPEG доступен по кнопке',async () => {
+  const service = deferredAnalysis(), calls = [];
+  const translator = {
+    watch(id,n,source,loaded){if (loaded) calls.push('watch');},
+    async check(){}, async queue(){calls.push('queue');return {blob:new Blob(['translated'])};}
+  };
+  const {$} = await openReader(null,'panels','instant','true',undefined,service,null,{
+    book:{id:'sample',page:2,pages:3,local:true},location:{protocol:'https:'},
+    translator,store:{translated:()=>false},
+    fetch:path=>{calls.push(path);return Response.json(manualEdition);}
+  });
+  await flush();
+  assert.equal($('#refinePage').hidden,true);
+  assert.equal($('#nextPage')['aria-label'],'Первый кадр');
+  assert.deepEqual(calls,['/api/translation/sample/layout']);
+  assert.equal(service.jobs.length,0);
+  $('#translatePage').onclick();
+  await flush();
+  assert.deepEqual(calls,['/api/translation/sample/layout','queue']);
+  assert.equal($('#pageImage').translation.hidden,false);
+});
+
+test('поздняя разметка не двигает камеру и не даёт начать платную очередь',async () => {
+  let resolve;
+  const calls = [];
+  const {$,timers} = await openReader(()=>[], 'panels','instant','false',undefined,null,null,{
+    deferLoad:true,location:{protocol:'https:'},book:{id:'sample',page:2,pages:3,local:true},
+    store:{translated:()=>false},
+    translator:{watch(id,n,source,loaded){if (loaded) calls.push('watch');},async check(){}},
+    fetch:path=>{calls.push(path);return new Promise(done=>resolve=done);}
+  });
+  const loaded = $('#pageImage').onload();
+  timers.values().next().value();
+  await loaded;
+  await flush();
+  assert.equal($('#translatePage').disabled,false);
+  assert.equal($('#nextPage')['aria-label'],'Вперёд на страницу');
+  resolve(Response.json(manualEdition));
+  await flush();
+  assert.equal($('#nextPage')['aria-label'],'Вперёд на страницу');
+  assert.deepEqual(calls,['/api/translation/sample/layout']);
 });
 
 test('Pax Americana opens its printed cover once, with or without an arc or saved position',async () => {

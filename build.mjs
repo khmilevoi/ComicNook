@@ -32,7 +32,7 @@ export async function buildPanel(directory) {
   const replacements = new Map([
     ['analysis.js', ['/* DETECTORS */', read('analysis/panels.js') + '\n;\n' + read('analysis/dialogues.js')]],
     ['profile.js', ['/* LIBRARY_PROFILE */{}', "JSON.parse(document.getElementById('libraryProfile').textContent)"]],
-    ['matches.js', ['/* MATCH_DATA */null', '__PANEL_MATCHES__']],
+    ['matches.ts', ['/* MATCH_DATA */ emptyMap', '__PANEL_MATCHES__']],
     ['retry.js', ['/* PAGE_SIZES */null', '__PANEL_SIZES__']],
     ['downloads.js', ['__PANEL_HTTPS_URL__', 'https://panel.lan.example.com/']],
     ['sw.js', ['/* PANEL_ASSETS */[]', JSON.stringify([...assets.keys()])]],

@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {createHash} = require('node:crypto');
-const {createPanelMatches} = require('../../src/offline/matches.js');
+const {createPanelMatches} = require('../../src/offline/matches.ts');
 const {readFileSync} = require('node:fs');
 const {join} = require('node:path');
 

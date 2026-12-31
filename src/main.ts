@@ -1,5 +1,5 @@
 import '../sync/client.js';
-import './offline/matches.js';
+import './offline/matches';
 import './offline/offline.js';
 import './offline/retry.js';
 import './offline/background.js';
